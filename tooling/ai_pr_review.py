@@ -59,9 +59,11 @@ MAX_TOTAL_COMMENT_CHARS = 60_000
 MAX_PR_FILES_PAGES = 3
 MAX_COMMENT_PAGES = 5
 FORCE_COOLDOWN_SECONDS = 120
-KIMI_SINGLE_TIMEOUT_SECONDS = 120
-KIMI_TOTAL_BUDGET_SECONDS = 260
+KIMI_STREAM_IDLE_TIMEOUT_SECONDS = 120
+KIMI_TOTAL_BUDGET_SECONDS = 420
 GITHUB_TIMEOUT_SECONDS = 25
+MAX_SSE_LINE_BYTES = 1_048_576
+MAX_STREAM_CONTENT_CHARS = MAX_REVIEW_BODY_CHARS + 4_096
 
 SKIP_EXACT_NAMES = frozenset(
     {
@@ -524,6 +526,7 @@ def record_usage_audit(
     attempts: int,
     outcome: str,
     usage: dict[str, int],
+    duration_seconds: float | None = None,
 ) -> None:
     safe_actor = sanitize_actor(actor)
     safe_trigger = sanitize_actor(triggering_actor) if triggering_actor else safe_actor
@@ -540,11 +543,13 @@ def record_usage_audit(
         if usage
         else "unavailable"
     )
+    dur_str = f"{duration_seconds:.1f}s" if duration_seconds is not None and duration_seconds >= 0 else "n/a"
     actor_display = safe_actor if safe_trigger == safe_actor else f"{safe_actor} (rerun by {safe_trigger})"
     print(
         f"[audit] run={safe_run_id}/{safe_attempt} actor={safe_actor} trigger={safe_trigger} "
         f"event={safe_event} pr=#{pr_number} sha={head_sha[:12]} model={model} effort={effort} "
-        f"files={reviewed_files}/{total_files} attempts={attempts} outcome={outcome} usage=({usage_str})"
+        f"files={reviewed_files}/{total_files} attempts={attempts} outcome={outcome} "
+        f"duration={dur_str} usage=({usage_str})"
     )
     append_summary(
         "AI PR Review Audit & Usage",
@@ -557,9 +562,105 @@ def record_usage_audit(
             f"| Model | `{model}` (`reasoning_effort={effort}`, attempts=`{attempts}`) |",
             f"| Files inspected | `{reviewed_files}/{total_files}` |",
             f"| Outcome | `{outcome}` |",
+            f"| Duration | `{dur_str}` |",
             f"| Token usage | `{usage_str}` |",
         ],
     )
+
+
+def _extract_text_from_content(content: Any, joiner: str = "\n") -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [p.get("text", "") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str)]
+        return joiner.join(p for p in parts if p)
+    return ""
+
+
+def _parse_kimi_json_response(data: Any) -> tuple[str | None, str, dict[str, int]]:
+    if not isinstance(data, dict):
+        return None, "Kimi API returned invalid JSON.", {}
+    usage = extract_safe_usage(data)
+    choices = data.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return None, "Kimi API returned empty choices.", usage
+    choice = choices[0]
+    finish_reason = str(choice.get("finish_reason") or "")
+    msg = choice.get("message") or {}
+    content = _extract_text_from_content(msg.get("content"), joiner="\n")
+    if finish_reason == "length":
+        return None, "Kimi API truncated output (finish_reason=length).", usage
+    if finish_reason != "stop":
+        # Never log raw external finish_reason string to public Actions logs/summaries.
+        return None, "Kimi API did not complete normally.", usage
+    if not content.strip():
+        return None, "Kimi API returned empty content.", usage
+    return content.strip(), "", usage
+
+
+def _parse_kimi_sse_stream(resp: Any, deadline: float) -> tuple[str | None, str, dict[str, int]]:
+    content_parts: list[str] = []
+    collected_chars = 0
+    usage: dict[str, int] = {}
+    finish_reason = ""
+    saw_done = False
+
+    while True:
+        if time.monotonic() > deadline:
+            return None, "Kimi API request timed out.", usage
+        raw_line = resp.readline(MAX_SSE_LINE_BYTES + 1)
+        if not raw_line:
+            break
+        if len(raw_line) > MAX_SSE_LINE_BYTES:
+            return None, "Kimi API stream line exceeded size limit.", usage
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line or line.startswith(":") or not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if not data_str:
+            continue
+        if data_str == "[DONE]":
+            saw_done = True
+            break
+        chunk = json.loads(data_str)
+        if not isinstance(chunk, dict):
+            continue
+        chunk_usage = extract_safe_usage(chunk)
+        choices = chunk.get("choices") or []
+        if not chunk_usage and choices and isinstance(choices[0], dict):
+            chunk_usage = extract_safe_usage(choices[0])
+        if chunk_usage:
+            usage = chunk_usage
+        if not choices or not isinstance(choices[0], dict):
+            continue
+        choice = choices[0]
+        fr = choice.get("finish_reason")
+        if isinstance(fr, str) and fr:
+            finish_reason = fr
+        delta = choice.get("delta") or {}
+        if isinstance(delta, dict):
+            # Intentionally ignore delta.reasoning_content so chain-of-thought is never posted to PRs.
+            piece = _extract_text_from_content(delta.get("content"), joiner="")
+            if piece and collected_chars < MAX_STREAM_CONTENT_CHARS:
+                remaining_cap = MAX_STREAM_CONTENT_CHARS - collected_chars
+                if len(piece) > remaining_cap:
+                    piece = piece[:remaining_cap]
+                content_parts.append(piece)
+                collected_chars += len(piece)
+
+    if finish_reason == "length":
+        return None, "Kimi API truncated output (finish_reason=length).", usage
+    if not finish_reason:
+        if not saw_done:
+            return None, "Kimi API stream ended unexpectedly.", usage
+        return None, "Kimi API did not complete normally.", usage
+    if finish_reason != "stop":
+        # Never log raw external finish_reason string to public Actions logs/summaries.
+        return None, "Kimi API did not complete normally.", usage
+    content = "".join(content_parts).strip()
+    if not content:
+        return None, "Kimi API returned empty content.", usage
+    return content, "", usage
 
 
 def call_kimi_api(
@@ -570,10 +671,10 @@ def call_kimi_api(
     max_completion_tokens: int,
     system_prompt: str,
     user_prompt: str,
-    timeout: int = KIMI_SINGLE_TIMEOUT_SECONDS,
+    timeout: int = KIMI_STREAM_IDLE_TIMEOUT_SECONDS,
     total_budget: int = KIMI_TOTAL_BUDGET_SECONDS,
 ) -> tuple[str | None, str, dict[str, int], int]:
-    """Call Moonshot official API. Returns (content, static_err, usage, attempts)."""
+    """Call Moonshot official API via SSE streaming. Returns (content, static_err, usage, attempts)."""
     if endpoint not in ALLOWED_ENDPOINTS.values():
         return None, "Refused non-official Moonshot API endpoint.", {}, 0
     if model not in ALLOWED_MODELS:
@@ -586,6 +687,8 @@ def call_kimi_api(
             {"role": "user", "content": user_prompt},
         ],
         "max_completion_tokens": max_completion_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
     }
     if reasoning_effort in ALLOWED_EFFORTS:
         payload["reasoning_effort"] = reasoning_effort
@@ -597,6 +700,7 @@ def call_kimi_api(
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "Accept": "text/event-stream",
             "User-Agent": "oak-ai-pr-review",
         },
         method="POST",
@@ -612,26 +716,15 @@ def call_kimi_api(
         attempts += 1
         try:
             with NO_REDIRECT_OPENER.open(req, timeout=min(timeout, int(remaining))) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            usage = extract_safe_usage(data if isinstance(data, dict) else {})
-            choices = data.get("choices") or []
-            if not choices or not isinstance(choices[0], dict):
-                return None, "Kimi API returned empty choices.", usage, attempts
-            choice = choices[0]
-            finish_reason = str(choice.get("finish_reason") or "")
-            msg = choice.get("message") or {}
-            content = msg.get("content")
-            if isinstance(content, list):
-                parts = [p.get("text", "") for p in content if isinstance(p, dict)]
-                content = "\n".join(p for p in parts if p)
-            if finish_reason == "length":
-                return None, "Kimi API truncated output (finish_reason=length).", usage, attempts
-            if finish_reason != "stop":
-                # Never log raw external finish_reason string to public Actions logs/summaries.
-                return None, "Kimi API did not complete normally.", usage, attempts
-            if not isinstance(content, str) or not content.strip():
-                return None, "Kimi API returned empty content.", usage, attempts
-            return content.strip(), "", usage, attempts
+                content_type = ""
+                if hasattr(resp, "headers") and resp.headers is not None:
+                    content_type = str(resp.headers.get("Content-Type") or "").lower()
+                if "application/json" in content_type and "event-stream" not in content_type:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    content, err, usage = _parse_kimi_json_response(data)
+                else:
+                    content, err, usage = _parse_kimi_sse_stream(resp, deadline)
+            return content, err, usage, attempts
         except urllib.error.HTTPError as exc:
             # Never log external HTTP error response bodies to public Actions logs/summaries.
             last_err = f"Kimi API returned HTTP {exc.code}."
@@ -1021,6 +1114,8 @@ def run_review(args: argparse.Namespace) -> int:
     audit_outcome = "internal_error"
     audit_usage: dict[str, int] = {}
     audit_attempts = 0
+    call_started_at = time.monotonic()
+    api_duration: float | None = None
     try:
         raw_review, err, audit_usage, audit_attempts = call_kimi_api(
             endpoint=endpoint,
@@ -1031,6 +1126,7 @@ def run_review(args: argparse.Namespace) -> int:
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
+        api_duration = time.monotonic() - call_started_at
         if raw_review is None:
             audit_outcome = "api_error"
             msg = f"AI PR review unavailable (non-blocking): {err}"
@@ -1086,6 +1182,7 @@ def run_review(args: argparse.Namespace) -> int:
             attempts=audit_attempts,
             outcome=audit_outcome,
             usage=audit_usage,
+            duration_seconds=api_duration if api_duration is not None else (time.monotonic() - call_started_at),
         )
 
 
