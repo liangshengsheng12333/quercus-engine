@@ -20,6 +20,9 @@ pub struct ClipAudioEffect {
 	pub pan: Option<f64>,
 	/// All static scalar parameters the entry carries, keyed by input id.
 	pub params: Vec<(String, f64)>,
+	/// Optional explicit sidechain source audio track id (used by `Ducking`).
+	/// `None` uses the legacy sequence-accumulator fallback.
+	pub sidechain_track: Option<NodeId>,
 }
 
 /// The engine's loudness measurement POD. Layout matches
@@ -71,7 +74,18 @@ pub struct AudioBusEffect {
 }
 
 /// One entry of an audio track's effect chain.
-pub type TrackAudioEffect = AudioBusEffect;
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackAudioEffect {
+	/// Built-in effect type id.
+	pub type_id: String,
+	/// Whether the effect is enabled.
+	pub enabled: bool,
+	/// All static scalar parameters the entry carries, keyed by input id.
+	pub params: Vec<(String, f64)>,
+	/// Optional explicit sidechain source audio track id (used by `Ducking`).
+	/// `None` uses the legacy sequence-accumulator fallback.
+	pub sidechain_track: Option<NodeId>,
+}
 
 /// Per-clip audio mix state.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -243,6 +257,30 @@ unsafe extern "C" {
 		input_id_len: usize,
 		value: f64,
 	) -> bool;
+	fn quercus_editor_clip_audio_effect_sidechain_track(
+		session: *const c_void,
+		clip: u64,
+		index: i32,
+		out_track: *mut u64,
+	) -> bool;
+	fn quercus_editor_set_clip_audio_effect_sidechain_track(
+		session: *const c_void,
+		clip: u64,
+		index: i32,
+		sidechain_track: u64,
+	) -> bool;
+	fn quercus_editor_track_audio_effect_sidechain_track(
+		session: *const c_void,
+		track: u64,
+		index: i32,
+		out_track: *mut u64,
+	) -> bool;
+	fn quercus_editor_set_track_audio_effect_sidechain_track(
+		session: *const c_void,
+		track: u64,
+		index: i32,
+		sidechain_track: u64,
+	) -> bool;
 }
 
 /// Known static parameter input ids for each built-in audio effect type.
@@ -344,12 +382,14 @@ impl EditorSession {
 				.iter()
 				.find(|(input, _)| input == "panning_in")
 				.map(|(_, value)| *value);
+			let sidechain_track = self.clip_audio_effect_sidechain_track(clip, index as usize);
 			effects.push(ClipAudioEffect {
 				type_id,
 				enabled: info.enabled,
 				volume,
 				pan,
 				params,
+				sidechain_track,
 			});
 		}
 		Some(ClipAudioState {
@@ -582,6 +622,7 @@ impl EditorSession {
 					type_id: String::new(),
 					enabled: false,
 					params: Vec::new(),
+					sidechain_track: None,
 				});
 				continue;
 			}
@@ -600,10 +641,12 @@ impl EditorSession {
 				}
 				.then_some(value)
 			});
+			let sidechain_track = self.track_audio_effect_sidechain_track(track, index as usize);
 			effects.push(TrackAudioEffect {
 				type_id,
 				enabled: info.enabled,
 				params,
+				sidechain_track,
 			});
 		}
 		effects
@@ -682,6 +725,127 @@ impl EditorSession {
 				input_id.as_ptr(),
 				input_id.len(),
 				value,
+			)
+		}
+	}
+
+	/// Reads the explicit sidechain source track id of one clip audio effect
+	/// entry.
+	///
+	/// Returns `None` when the effect uses the legacy sequence-accumulator
+	/// fallback, when `clip` is invalid or not a clip, or when `index` is out
+	/// of range.
+	pub fn clip_audio_effect_sidechain_track(&self, clip: NodeId, index: usize) -> Option<NodeId> {
+		let Ok(index) = i32::try_from(index) else {
+			return None;
+		};
+		let mut raw = 0u64;
+		if !unsafe {
+			quercus_editor_clip_audio_effect_sidechain_track(self.ptr, clip.raw(), index, &mut raw)
+		} || raw == 0
+		{
+			return None;
+		}
+		Some(NodeId::from_raw(raw))
+	}
+
+	/// Sets or clears the explicit sidechain source track of one clip audio
+	/// effect entry as one undo entry.
+	///
+	/// Passing `None` clears the routing back to the legacy sequence-accumulator
+	/// fallback. Passing `Some(target)` requires the effect to be `Ducking`,
+	/// `clip` to live on a sequence track, and `target` to be a different audio
+	/// track in the same sequence. Writing the already stored value is a no-op
+	/// that pushes no undo entry and returns `true`.
+	pub fn set_clip_audio_effect_sidechain_track(
+		&self,
+		clip: NodeId,
+		index: usize,
+		sidechain_track: Option<NodeId>,
+	) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		let raw_target = match sidechain_track {
+			None => 0,
+			Some(id) => {
+				if !id.is_valid() || id.raw() == 0 {
+					return false;
+				}
+				id.raw()
+			}
+		};
+		unsafe {
+			quercus_editor_set_clip_audio_effect_sidechain_track(
+				self.ptr,
+				clip.raw(),
+				index,
+				raw_target,
+			)
+		}
+	}
+
+	/// Reads the explicit sidechain source track id of one audio-track effect
+	/// entry.
+	///
+	/// Returns `None` when the effect uses the legacy sequence-accumulator
+	/// fallback, when `track` is invalid or not an audio track, or when `index`
+	/// is out of range.
+	pub fn track_audio_effect_sidechain_track(
+		&self,
+		track: NodeId,
+		index: usize,
+	) -> Option<NodeId> {
+		let Ok(index) = i32::try_from(index) else {
+			return None;
+		};
+		let mut raw = 0u64;
+		if !unsafe {
+			quercus_editor_track_audio_effect_sidechain_track(
+				self.ptr,
+				track.raw(),
+				index,
+				&mut raw,
+			)
+		} || raw == 0
+		{
+			return None;
+		}
+		Some(NodeId::from_raw(raw))
+	}
+
+	/// Sets or clears the explicit sidechain source track of one audio-track
+	/// effect entry as one undo entry.
+	///
+	/// Passing `None` clears the routing back to the legacy sequence-accumulator
+	/// fallback. Passing `Some(target)` requires the effect to be `Ducking` and
+	/// `target` to be a different audio track in the same sequence. Writing the
+	/// already stored value is a no-op that pushes no undo entry and returns
+	/// `true`.
+	pub fn set_track_audio_effect_sidechain_track(
+		&self,
+		track: NodeId,
+		index: usize,
+		sidechain_track: Option<NodeId>,
+	) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		let raw_target = match sidechain_track {
+			None => 0,
+			Some(id) => {
+				if !id.is_valid() || id.raw() == 0 {
+					return false;
+				}
+				id.raw()
+			}
+		};
+		unsafe {
+			quercus_editor_set_track_audio_effect_sidechain_track(
+				self.ptr,
+				track.raw(),
+				index,
+				raw_target,
 			)
 		}
 	}

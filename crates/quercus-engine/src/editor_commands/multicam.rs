@@ -662,6 +662,95 @@ pub fn set_clip_audio_effect_param(
 	})
 }
 
+/// Read the explicit sidechain source track of one clip audio effect entry.
+///
+/// Returns `Ok(None)` when the entry uses the legacy sequence-accumulator
+/// fallback, or `Ok(Some(track_id))` when an explicit sidechain track is set.
+///
+/// # Errors
+///
+/// Returns `Err` when `clip` is not a clip block or `index` is out of range.
+pub fn clip_audio_effect_sidechain_track(
+	project: &ProjectRef,
+	clip: NodeId,
+	index: usize,
+) -> Result<Option<NodeId>, String> {
+	let guard = lock(project);
+	let clip_behavior = guard
+		.graph
+		.get(clip)
+		.and_then(|entry| entry.behavior.as_any())
+		.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
+		.ok_or_else(|| "the node is not a clip".to_string())?;
+	let effect = clip_behavior
+		.core
+		.audio_effects
+		.get(index)
+		.ok_or_else(|| "audio effect index out of range".to_string())?;
+	Ok(effect.sidechain_track)
+}
+
+/// Set or clear the explicit sidechain source track of one clip audio effect
+/// entry as one undoable command.
+///
+/// Passing `None` clears the routing back to the legacy sequence-accumulator
+/// fallback. Passing `Some(target)` requires the effect to be `Ducking`,
+/// `clip` to belong to a track in a sequence, and `target` to be a different
+/// `TrackType::Audio` track in the same sequence. Writing the already stored
+/// value is a no-op and pushes no undo row.
+pub fn set_clip_audio_effect_sidechain_track(
+	project: &ProjectRef,
+	clip: NodeId,
+	index: usize,
+	sidechain_track: Option<NodeId>,
+) -> Result<(), String> {
+	let (old, new) = {
+		let guard = lock(project);
+		let old = guard
+			.graph
+			.get(clip)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
+			.map(|clip| clip.core.clone())
+			.ok_or_else(|| "the node is not a clip".to_string())?;
+		let mut new = old.clone();
+		let effect = new
+			.audio_effects
+			.get_mut(index)
+			.ok_or_else(|| "audio effect index out of range".to_string())?;
+		if let Some(target) = sidechain_track {
+			if effect.type_id != quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID {
+				return Err(
+					"explicit sidechain routing is only supported on Ducking effects".into(),
+				);
+			}
+			let (own_track, own_seq) =
+				super::track_audio::owning_track_and_sequence_of_clip(&guard.graph, clip)
+					.ok_or_else(|| "clip is not attached to a sequence track".to_string())?;
+			super::track_audio::validate_sidechain_target(
+				&guard.graph,
+				own_track,
+				own_seq,
+				target,
+			)?;
+		}
+		if effect.sidechain_track == sidechain_track {
+			return Ok(());
+		}
+		effect.sidechain_track = sidechain_track;
+		(old, new)
+	};
+	let redo_project = project.clone();
+	let undo_project = project.clone();
+	push_command(
+		quercus_undo::undocommand::UndoCommand::from_closures(
+			move || set_clip_core(&redo_project, clip, &new),
+			move || set_clip_core(&undo_project, clip, &old),
+		),
+		"Set Clip Audio Effect Sidechain",
+	)
+}
+
 /// The Volume effect type id (re-exported for the dispatcher's validation
 /// and for SDK-side convenience constants).
 pub const VOLUME_AUDIO_EFFECT: &str = AUDIO_EFFECT_VOLUME_TYPE_ID;

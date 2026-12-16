@@ -191,6 +191,7 @@ impl StoredBusEffect {
 				.iter()
 				.map(|param| (param.input.clone(), NodeValue::Float(param.value)))
 				.collect(),
+			..Default::default()
 		}
 	}
 }
@@ -636,6 +637,7 @@ mod tests {
 				("ceiling_db".into(), NodeValue::Float(-1.0)),
 				("release_ms".into(), NodeValue::Float(50.0)),
 			],
+			..Default::default()
 		};
 		store_bus_effects(&mut settings, 42, &[effect.clone()]).expect("store");
 		assert!(settings.contains_key(AUDIO_BUS_EFFECTS_SETTING));

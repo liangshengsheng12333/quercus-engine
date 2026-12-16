@@ -273,6 +273,7 @@ fn render_batch_wire_roundtrip() {
 							input: "volume_in".into(),
 							value: WireNodeValue::Float(0.25),
 						}],
+						..Default::default()
 					}],
 					effects: vec![WireMontageEffect {
 						type_id: "org.olivevideoeditor.Olive.opacity".into(),
@@ -428,6 +429,7 @@ fn montage_clip_effects_are_additive_and_values_roundtrip() {
 			"panning_in".into(),
 			quercus_node::value::NodeValue::Float(-0.25),
 		)],
+		..Default::default()
 	}];
 	let wire = wire_montage_clip_from(&ticket_clip);
 	assert_eq!(wire.pan, 0.25);
@@ -539,6 +541,7 @@ fn render_audio_batch_wire_roundtrip() {
 					input: "ceiling_db".into(),
 					value: WireNodeValue::Float(-1.0),
 				}],
+				..Default::default()
 			}],
 			..Default::default()
 		}],
@@ -586,6 +589,7 @@ fn audio_ticket_spec_track_buses_and_hello_caps_roundtrip_and_legacy_defaults() 
 				"threshold_db".into(),
 				quercus_node::value::NodeValue::Float(-18.0),
 			)],
+			..Default::default()
 		}],
 	};
 	let wire_bus = wire_audio_track_bus_from(&ticket_bus);
@@ -623,6 +627,77 @@ fn audio_ticket_spec_track_buses_and_hello_caps_roundtrip_and_legacy_defaults() 
 	)
 	.unwrap();
 	assert!(modern_caps.track_audio_effects);
+	assert!(!modern_caps.sidechain_ducking);
+}
+
+#[test]
+fn wire_montage_audio_effect_sidechain_roundtrip_and_hello_caps() {
+	use crate::ticket::{AudioSidechainSource, MontageAudioEffect};
+
+	// 1. None omits `sidechain_track` from JSON and round-trips to None.
+	let legacy_fx = MontageAudioEffect {
+		type_id: "org.olivevideoeditor.Olive.ducking".into(),
+		enabled: true,
+		params: Vec::new(),
+		sidechain: None,
+	};
+	let wire_legacy = wire_audio_effect_from(&legacy_fx);
+	let legacy_json = serde_json::to_value(&wire_legacy).unwrap();
+	assert!(
+		legacy_json.get("sidechain_track").is_none(),
+		"None sidechain must be omitted via skip_serializing_if"
+	);
+	assert_eq!(montage_audio_effect_from(&wire_legacy), legacy_fx);
+
+	// 2. Silent serializes as -1 and round-trips to Some(Silent).
+	let silent_fx = MontageAudioEffect {
+		sidechain: Some(AudioSidechainSource::Silent),
+		..legacy_fx.clone()
+	};
+	let wire_silent = wire_audio_effect_from(&silent_fx);
+	let silent_json = serde_json::to_value(&wire_silent).unwrap();
+	assert_eq!(silent_json["sidechain_track"], -1);
+	let parsed_silent: WireMontageAudioEffect = serde_json::from_value(silent_json).unwrap();
+	assert_eq!(montage_audio_effect_from(&parsed_silent), silent_fx);
+
+	// 3. Track(3) serializes as 3 and round-trips to Some(Track(3)).
+	let track_fx = MontageAudioEffect {
+		sidechain: Some(AudioSidechainSource::Track(3)),
+		..legacy_fx.clone()
+	};
+	let wire_track = wire_audio_effect_from(&track_fx);
+	let track_json = serde_json::to_value(&wire_track).unwrap();
+	assert_eq!(track_json["sidechain_track"], 3);
+	let parsed_track: WireMontageAudioEffect = serde_json::from_value(track_json).unwrap();
+	assert_eq!(montage_audio_effect_from(&parsed_track), track_fx);
+
+	// 4. Unknown negative wire value degrades cleanly to Silent (never legacy None).
+	let malformed: WireMontageAudioEffect = serde_json::from_str(
+		r#"{"type_id":"org.olivevideoeditor.Olive.ducking","enabled":true,"sidechain_track":-42}"#,
+	)
+	.unwrap();
+	assert_eq!(
+		montage_audio_effect_from(&malformed).sidechain,
+		Some(AudioSidechainSource::Silent)
+	);
+
+	// 5. Legacy JSON without sidechain_track field defaults to None.
+	let old_wire: WireMontageAudioEffect =
+		serde_json::from_str(r#"{"type_id":"org.olivevideoeditor.Olive.ducking","enabled":true}"#)
+			.unwrap();
+	assert_eq!(old_wire.sidechain_track, None);
+	assert_eq!(montage_audio_effect_from(&old_wire).sidechain, None);
+
+	// 6. HelloCapsMsg::sidechain_ducking defaults to false on legacy payload and parses true.
+	let old_caps: HelloCapsMsg =
+		serde_json::from_str(r#"{"protocol_version":1,"formats":[4],"max_slot_bytes":4096}"#)
+			.unwrap();
+	assert!(!old_caps.sidechain_ducking);
+	let new_caps: HelloCapsMsg = serde_json::from_str(
+		r#"{"protocol_version":1,"formats":[4],"max_slot_bytes":4096,"sidechain_ducking":true}"#,
+	)
+	.unwrap();
+	assert!(new_caps.sidechain_ducking);
 }
 
 #[test]

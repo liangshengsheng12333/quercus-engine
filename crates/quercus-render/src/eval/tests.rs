@@ -2279,6 +2279,7 @@ fn volume_effect(value: f64) -> crate::ticket::MontageAudioEffect {
 			quercus_node::block::AUDIO_VOLUME_INPUT.to_string(),
 			NodeValue::Float(value),
 		)],
+		..Default::default()
 	}
 }
 
@@ -2290,6 +2291,7 @@ fn pan_effect(value: f64) -> crate::ticket::MontageAudioEffect {
 			quercus_node::block::AUDIO_PAN_INPUT.to_string(),
 			NodeValue::Float(value),
 		)],
+		..Default::default()
 	}
 }
 
@@ -2431,6 +2433,7 @@ fn audio_param_effect(type_id: &str, params: &[(&str, f64)]) -> crate::ticket::M
 			.iter()
 			.map(|(input, value)| (input.to_string(), NodeValue::Float(*value)))
 			.collect(),
+		..Default::default()
 	}
 }
 
@@ -2536,6 +2539,7 @@ fn clip_audio_effects_bypass_disabled_and_unknown() {
 		type_id: unknown_id.into(),
 		enabled: true,
 		params: Vec::new(),
+		..Default::default()
 	};
 	let clip = audio_test_clip(
 		1.0,
@@ -2574,11 +2578,13 @@ fn clip_audio_effect_defaults_when_params_are_missing() {
 				type_id: quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID.into(),
 				enabled: true,
 				params: Vec::new(),
+				..Default::default()
 			},
 			crate::ticket::MontageAudioEffect {
 				type_id: quercus_node::block::AUDIO_EFFECT_PAN_TYPE_ID.into(),
 				enabled: true,
 				params: Vec::new(),
+				..Default::default()
 			},
 		],
 	);
@@ -2913,6 +2919,7 @@ fn track_bus_disabled_and_unknown_effects_are_bypassed() {
 		type_id: "com.example.unknown.trackfx".into(),
 		enabled: true,
 		params: Vec::new(),
+		..Default::default()
 	};
 
 	let params = crate::ticket::AudioTicketParams {
@@ -5211,4 +5218,404 @@ fn test_context_stubs_report_their_contracts() {
 	assert!(behavior
 		.duplicate(&quercus_node::node::NodeCore::new())
 		.is_some());
+}
+
+fn ducking_effect(
+	threshold_db: f64,
+	amount_db: f64,
+	sidechain: Option<crate::ticket::AudioSidechainSource>,
+) -> crate::ticket::MontageAudioEffect {
+	crate::ticket::MontageAudioEffect {
+		type_id: quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID.to_string(),
+		enabled: true,
+		params: vec![
+			(
+				quercus_node::block::AUDIO_DUCKING_THRESHOLD_INPUT.to_string(),
+				NodeValue::Float(threshold_db),
+			),
+			(
+				quercus_node::block::AUDIO_DUCKING_AMOUNT_INPUT.to_string(),
+				NodeValue::Float(amount_db),
+			),
+			(
+				quercus_node::block::AUDIO_DUCKING_ATTACK_INPUT.to_string(),
+				NodeValue::Float(0.5),
+			),
+			(
+				quercus_node::block::AUDIO_DUCKING_RELEASE_INPUT.to_string(),
+				NodeValue::Float(10.0),
+			),
+		],
+		sidechain,
+	}
+}
+
+#[test]
+fn explicit_sidechain_ducking_reversed_order_post_track_fx_and_clip_level() {
+	use crate::ticket::{AudioSidechainSource, AudioTicketParams, AudioTrackBus};
+
+	let rate = 48_000usize;
+	let frames = rate / 10; // 0.1 s
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 10));
+
+	// Music on Track 0 (hard-left, 0.5), Dialogue on Track 1 (hard-right, 0.2).
+	// Reversed track order: Track 0 appears BEFORE Track 1 in the montage.
+	let music_wav = TempWav::write_mono_f32("sc_music", rate as u32, &vec![0.5f32; frames]);
+	let dialogue_wav = TempWav::write_mono_f32("sc_dialogue", rate as u32, &vec![0.2f32; frames]);
+	let make_clip = |wav: &TempWav, pan: f32, start: Rational, end: Rational, fx| {
+		let mut c = wav_clip(wav, start, end, fx);
+		c.pan = pan;
+		c
+	};
+
+	// Case 1 (Post-track-FX boost): Dialogue raw is 0.2 (-14 dBFS), threshold is -10 dBFS (~0.316).
+	// Track 1 has Volume(2.5) -> post-track-FX dialogue is 0.5 (-6 dBFS > -10 dBFS),
+	// so Track 0 MUST duck by -12 dB (0.5 * 0.251 = ~0.126 on L).
+	let boosted = AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x3, // stereo
+		montage: vec![
+			make_clip(&music_wav, -1.0, range.in_(), range.out(), Vec::new()),
+			make_clip(&dialogue_wav, 1.0, range.in_(), range.out(), Vec::new()),
+		],
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![ducking_effect(
+					-10.0,
+					-12.0,
+					Some(AudioSidechainSource::Track(1)),
+				)],
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![volume_effect(2.5)],
+			},
+		],
+		..Default::default()
+	};
+	let mut acc_boosted = vec![0.0f32; frames * 2];
+	mix_audio_montage(&boosted, rate as i32, 2, frames, &mut acc_boosted).unwrap();
+	let steady = (frames * 3 / 4) * 2;
+	let music_l_boosted = acc_boosted[steady];
+	let dialogue_r_boosted = acc_boosted[steady + 1];
+	let expected_dialogue_r = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+	let expected_music_l = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+	assert!(
+		music_l_boosted < expected_music_l * 0.4,
+		"Track 0 music must duck against Track 1 post-FX boosted dialogue, got L={music_l_boosted}"
+	);
+	assert!(
+		(dialogue_r_boosted - expected_dialogue_r).abs() < 0.02,
+		"Track 1 boosted dialogue should stay ~{expected_dialogue_r} on R, got {dialogue_r_boosted}"
+	);
+
+	// Case 2 (Post-track-FX cut): Track 1 has Volume(0.25) -> post-track-FX dialogue is 0.05 (-26 dBFS),
+	// well below -10 dBFS threshold, so Track 0 MUST NOT duck (~expected_music_l on L).
+	let cut = AudioTicketParams {
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![ducking_effect(
+					-10.0,
+					-12.0,
+					Some(AudioSidechainSource::Track(1)),
+				)],
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![volume_effect(0.25)],
+			},
+		],
+		..boosted.clone()
+	};
+	let mut acc_cut = vec![0.0f32; frames * 2];
+	mix_audio_montage(&cut, rate as i32, 2, frames, &mut acc_cut).unwrap();
+	let music_l_cut = acc_cut[steady];
+	assert!(
+		(music_l_cut - expected_music_l).abs() < 0.02,
+		"Track 0 must not duck when Track 1 post-FX is below threshold, got L={music_l_cut}"
+	);
+
+	// Case 3 (Clip-level explicit sidechain across reversed order with sub-range clip offset):
+	// Track 0 has NO track FX, only a clip spanning [0.025s, 0.1s) with explicit sidechain Track(1).
+	let clip_level = AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x3,
+		montage: vec![
+			make_clip(
+				&music_wav,
+				-1.0,
+				Rational::new(1, 40),
+				range.out(),
+				vec![ducking_effect(
+					-10.0,
+					-12.0,
+					Some(AudioSidechainSource::Track(1)),
+				)],
+			),
+			make_clip(&dialogue_wav, 1.0, range.in_(), range.out(), Vec::new()),
+		],
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: Vec::new(),
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![volume_effect(2.5)],
+			},
+		],
+		..Default::default()
+	};
+	let mut acc_clip = vec![0.0f32; frames * 2];
+	mix_audio_montage(&clip_level, rate as i32, 2, frames, &mut acc_clip).unwrap();
+	assert!(
+		acc_clip[steady] < expected_music_l * 0.4,
+		"clip-level explicit sidechain must duck against Track 1 post-FX slice, got L={}",
+		acc_clip[steady]
+	);
+}
+
+#[test]
+fn explicit_sidechain_silent_never_falls_back_to_legacy_accumulator() {
+	use crate::ticket::{AudioSidechainSource, AudioTicketParams, AudioTrackBus};
+
+	let rate = 48_000usize;
+	let frames = rate / 20;
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 20));
+
+	let loud_wav = TempWav::write_mono_f32("sc_silent_loud", rate as u32, &vec![0.8f32; frames]);
+	let music_wav = TempWav::write_mono_f32("sc_silent_music", rate as u32, &vec![0.4f32; frames]);
+	let mut c0 = wav_clip(&loud_wav, range.in_(), range.out(), Vec::new());
+	c0.pan = 1.0; // R only
+	let mut c1 = wav_clip(&music_wav, range.in_(), range.out(), Vec::new());
+	c1.pan = -1.0; // L only
+
+	// Track 0 is loud (0.8 on R) and sits BEFORE Track 1 in the accumulator.
+	// Track 1 has Ducking with explicit `Silent` (e.g. muted/deleted target):
+	// it MUST NOT duck against Track 0 in the accumulator!
+	let silent_params = AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x3,
+		montage: vec![c0.clone(), c1.clone()],
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: Vec::new(),
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![ducking_effect(
+					-20.0,
+					-18.0,
+					Some(AudioSidechainSource::Silent),
+				)],
+			},
+		],
+		..Default::default()
+	};
+	let mut acc_silent = vec![0.0f32; frames * 2];
+	mix_audio_montage(&silent_params, rate as i32, 2, frames, &mut acc_silent).unwrap();
+	let steady = (frames * 3 / 4) * 2;
+	let expected_unducked = 0.4 * std::f32::consts::FRAC_1_SQRT_2;
+	assert!(
+		(acc_silent[steady] - expected_unducked).abs() < 0.01,
+		"AudioSidechainSource::Silent must never fall back to legacy accumulator, got L={}",
+		acc_silent[steady]
+	);
+
+	// Contrast: with `sidechain: None` (legacy fallback), Track 1 DOES duck against Track 0!
+	let legacy_params = AudioTicketParams {
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: Vec::new(),
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![ducking_effect(-20.0, -18.0, None)],
+			},
+		],
+		..silent_params
+	};
+	let mut acc_legacy = vec![0.0f32; frames * 2];
+	mix_audio_montage(&legacy_params, rate as i32, 2, frames, &mut acc_legacy).unwrap();
+	assert!(
+		acc_legacy[steady] < expected_unducked * 0.25,
+		"sidechain: None must preserve legacy accumulator ducking, got L={}",
+		acc_legacy[steady]
+	);
+}
+
+#[test]
+fn explicit_sidechain_self_ref_oob_and_cycles_are_deterministic_and_safe() {
+	use crate::ticket::{AudioSidechainSource, AudioTicketParams, AudioTrackBus};
+
+	let rate = 48_000usize;
+	let frames = rate / 20;
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 20));
+
+	let wav_a = TempWav::write_mono_f32("sc_cyc_a", rate as u32, &vec![0.5f32; frames]);
+	let wav_b = TempWav::write_mono_f32("sc_cyc_b", rate as u32, &vec![0.5f32; frames]);
+	let mut clip_a = wav_clip(&wav_a, range.in_(), range.out(), Vec::new());
+	clip_a.pan = -1.0;
+	let mut clip_b = wav_clip(&wav_b, range.in_(), range.out(), Vec::new());
+	clip_b.pan = 1.0;
+
+	// 1. Self-reference (0 -> 0) and out-of-bounds (Track(99)) evaluate against silence.
+	let self_and_oob = AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x3,
+		montage: vec![clip_a.clone(), clip_b.clone()],
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![ducking_effect(
+					-20.0,
+					-18.0,
+					Some(AudioSidechainSource::Track(0)),
+				)],
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![ducking_effect(
+					-20.0,
+					-18.0,
+					Some(AudioSidechainSource::Track(99)),
+				)],
+			},
+		],
+		..Default::default()
+	};
+	let mut acc = vec![0.0f32; frames * 2];
+	mix_audio_montage(&self_and_oob, rate as i32, 2, frames, &mut acc).unwrap();
+	let steady = (frames * 3 / 4) * 2;
+	let expected_unducked = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+	assert!((acc[steady] - expected_unducked).abs() < 0.01);
+	assert!((acc[steady + 1] - expected_unducked).abs() < 0.01);
+
+	// 2. Explicit 2-cycle (0 <-> 1): Track 0 runs first (back-edge 1->0 is silent, so L stays unducked);
+	//    Track 1 runs second and sees Track 0's detector buffer (so R ducks strongly).
+	let explicit_cycle = AudioTicketParams {
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![ducking_effect(
+					-20.0,
+					-18.0,
+					Some(AudioSidechainSource::Track(1)),
+				)],
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![ducking_effect(
+					-20.0,
+					-18.0,
+					Some(AudioSidechainSource::Track(0)),
+				)],
+			},
+		],
+		..self_and_oob.clone()
+	};
+	let mut acc_cyc_1 = vec![0.0f32; frames * 2];
+	let mut acc_cyc_2 = vec![0.0f32; frames * 2];
+	mix_audio_montage(&explicit_cycle, rate as i32, 2, frames, &mut acc_cyc_1).unwrap();
+	mix_audio_montage(&explicit_cycle, rate as i32, 2, frames, &mut acc_cyc_2).unwrap();
+	assert_eq!(
+		acc_cyc_1, acc_cyc_2,
+		"cycle evaluation must be deterministic"
+	);
+	assert!(acc_cyc_1.iter().all(|s| s.is_finite()));
+	assert!((acc_cyc_1[steady] - expected_unducked).abs() < 0.01);
+	assert!(acc_cyc_1[steady + 1] < expected_unducked * 0.25);
+
+	// 3. Mixed explicit + implicit cycle: Track 0 explicitly references Track 1,
+	//    Track 1 has legacy ducking (implicit 0 -> 1). Deterministic, no panic.
+	let mixed_cycle = AudioTicketParams {
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![ducking_effect(
+					-20.0,
+					-18.0,
+					Some(AudioSidechainSource::Track(1)),
+				)],
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![ducking_effect(-20.0, -18.0, None)],
+			},
+		],
+		..self_and_oob
+	};
+	let mut acc_mixed = vec![0.0f32; frames * 2];
+	mix_audio_montage(&mixed_cycle, rate as i32, 2, frames, &mut acc_mixed).unwrap();
+	assert!(acc_mixed.iter().all(|s| s.is_finite()));
+	assert!((acc_mixed[steady] - expected_unducked).abs() < 0.01);
+	assert!(acc_mixed[steady + 1] < expected_unducked * 0.25);
+}
+
+#[test]
+fn explicit_sidechain_mixed_with_legacy_and_empty_source_track() {
+	use crate::ticket::{AudioSidechainSource, AudioTicketParams, AudioTrackBus};
+
+	let rate = 48_000usize;
+	let frames = rate / 20;
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 20));
+	let wav = TempWav::write_mono_f32("sc_empty_src", rate as u32, &vec![0.4f32; frames]);
+
+	// Track 0 has audio and explicitly references Track 1, which is empty (`clip_start == clip_end`).
+	// Track 0 must evaluate cleanly without ducking.
+	let params = AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x4, // mono
+		montage: vec![wav_clip(&wav, range.in_(), range.out(), Vec::new())],
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![ducking_effect(
+					-20.0,
+					-18.0,
+					Some(AudioSidechainSource::Track(1)),
+				)],
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 1,
+				effects: Vec::new(),
+			},
+		],
+		..Default::default()
+	};
+	let mut acc = vec![0.0f32; frames];
+	mix_audio_montage(&params, rate as i32, 1, frames, &mut acc).unwrap();
+	assert!((acc[frames * 3 / 4] - 0.4).abs() < 0.01);
 }

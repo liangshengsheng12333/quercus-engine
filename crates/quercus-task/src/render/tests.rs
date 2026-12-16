@@ -925,3 +925,149 @@ fn wait_idle_breaks_immediately_when_idle() {
 	});
 	assert_eq!(calls.load(Ordering::SeqCst), 1, "pump once, then break");
 }
+
+#[test]
+fn audio_montage_in_resolves_explicit_sidechain_dense_and_silent() {
+	use quercus_node::block::{ClipAudioEffect, AUDIO_EFFECT_DUCKING_TYPE_ID};
+	use quercus_render::ticket::AudioSidechainSource;
+
+	let project = project::Project::new();
+	let (sequence, track1, track2) = {
+		let mut guard = project.lock().unwrap();
+		guard.initialize().unwrap();
+		let (sc, sb) = SequenceBehavior::create();
+		let sequence = guard.graph.add_node(sc, sb);
+		let (lc, lb) = TrackListBehavior::create();
+		let list = guard.graph.add_node(lc, lb);
+		let (t1c, t1b) = TrackBehavior::create();
+		let track1 = guard.graph.add_node(t1c, t1b);
+		let (t2c, t2b) = TrackBehavior::create();
+		let track2 = guard.graph.add_node(t2c, t2b);
+
+		let add_clip = |g: &mut quercus_node::graph::Graph, track: id::NodeId, name: &str| {
+			let (fc, fb) = FootageBehavior::create();
+			let footage = g.add_node(fc, fb);
+			if let Some(f) = g
+				.get_mut(footage)
+				.and_then(|e| e.behavior.as_any_mut())
+				.and_then(|a| a.downcast_mut::<FootageBehavior>())
+			{
+				f.filename = name.to_string();
+				f.streams.push(quercus_node::footage::StreamInfo {
+					index: 1,
+					is_video: false,
+					video: None,
+					audio: None,
+					duration: Rational::new(5, 1),
+				});
+			}
+			let (cc, cb) = quercus_node::block::clip_create();
+			let clip = g.add_node(cc, cb);
+			if let Some(c) = g
+				.get_mut(clip)
+				.and_then(|e| e.behavior.as_any_mut())
+				.and_then(|a| a.downcast_mut::<quercus_node::block::ClipBlockBehavior>())
+			{
+				c.core.range = TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+			}
+			let _ = g.connect(
+				footage,
+				clip,
+				quercus_node::block::clip_input::TEXTURE_INPUT,
+				-1,
+			);
+			g.get_mut(track)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.blocks
+				.push(clip);
+		};
+
+		for (track, name) in [(track1, "music.wav"), (track2, "voice.wav")] {
+			guard
+				.graph
+				.get_mut(track)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.kind = TrackType::Audio;
+			add_clip(&mut guard.graph, track, name);
+		}
+		let mut duck = ClipAudioEffect::new(AUDIO_EFFECT_DUCKING_TYPE_ID);
+		duck.sidechain_track = Some(track2);
+		guard
+			.graph
+			.get_mut(track1)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackBehavior>()
+			.unwrap()
+			.audio_effects = vec![duck];
+
+		let list_b = guard
+			.graph
+			.get_mut(list)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackListBehavior>()
+			.unwrap();
+		list_b.kind = TrackType::Audio;
+		list_b.tracks = vec![track1, track2];
+		guard
+			.graph
+			.get_mut(sequence)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<SequenceBehavior>()
+			.unwrap()
+			.track_lists = vec![list];
+		(sequence, track1, track2)
+	};
+
+	let (clips, buses) =
+		RenderTask::audio_montage_in(&project, sequence, Rational::new(0, 1), Rational::new(2, 1));
+	assert_eq!(clips.len(), 2);
+	assert_eq!(buses.len(), 2);
+	assert_eq!(
+		buses[0].effects[0].sidechain,
+		Some(AudioSidechainSource::Track(1))
+	);
+	assert!(buses[1].effects.is_empty());
+
+	// Muting track2 degrades explicit target to Silent without falling back to legacy None.
+	{
+		let mut guard = project.lock().unwrap();
+		guard
+			.graph
+			.get_mut(track2)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackBehavior>()
+			.unwrap()
+			.muted = true;
+	}
+	let (clips_muted, buses_muted) =
+		RenderTask::audio_montage_in(&project, sequence, Rational::new(0, 1), Rational::new(2, 1));
+	assert_eq!(clips_muted.len(), 1);
+	assert_eq!(buses_muted.len(), 1);
+	assert_eq!(
+		buses_muted[0].effects[0].sidechain,
+		Some(AudioSidechainSource::Silent)
+	);
+	let _ = track1;
+}

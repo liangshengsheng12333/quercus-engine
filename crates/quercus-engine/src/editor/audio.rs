@@ -1121,6 +1121,206 @@ pub unsafe extern "C" fn quercus_editor_set_track_audio_effect_param(
 	.is_ok()
 }
 
+/// Reads the explicit sidechain source track id of one clip audio effect entry
+/// into `out_track`.
+///
+/// Writes `0` into `*out_track` when the effect uses the legacy
+/// sequence-accumulator fallback, or the non-zero sidechain track identity
+/// when an explicit sidechain track is configured.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session or clip, a negative or out-of-range
+/// `index`, or a null `out_track` (nothing is written).
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `out_track` must
+/// be null or point to one writable `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_clip_audio_effect_sidechain_track(
+	session: *const EditorSessionHandle,
+	clip: u64,
+	index: i32,
+	out_track: *mut u64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	if out_track.is_null() {
+		return false;
+	}
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(clip) = NodeId::from_identity(clip) else {
+		return false;
+	};
+	let Ok(sidechain) =
+		crate::editor_commands::clip_audio_effect_sidechain_track(&session.project(), clip, index)
+	else {
+		return false;
+	};
+	unsafe {
+		out_track.write(sidechain.map(|id| id.identity()).unwrap_or(0));
+	}
+	true
+}
+
+/// Sets or clears the explicit sidechain source track of one clip audio effect
+/// entry as one undo entry.
+///
+/// Passing `sidechain_track == 0` clears the routing back to the legacy
+/// sequence-accumulator fallback. A non-zero `sidechain_track` requires the
+/// effect to be `Ducking`, `clip` to live on a sequence track, and
+/// `sidechain_track` to name a different audio track in the same sequence.
+/// Writing the already stored value is a no-op and records no undo entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session or clip, a negative or out-of-range
+/// `index`, a non-ducking effect when `sidechain_track != 0`, or an invalid,
+/// non-audio, self, or cross-sequence `sidechain_track`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and must not be used
+/// concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_set_clip_audio_effect_sidechain_track(
+	session: *const EditorSessionHandle,
+	clip: u64,
+	index: i32,
+	sidechain_track: u64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(clip) = NodeId::from_identity(clip) else {
+		return false;
+	};
+	let target = if sidechain_track == 0 {
+		None
+	} else {
+		let Some(id) = NodeId::from_identity(sidechain_track) else {
+			return false;
+		};
+		Some(id)
+	};
+	crate::editor_commands::set_clip_audio_effect_sidechain_track(
+		&session.project(),
+		clip,
+		index,
+		target,
+	)
+	.is_ok()
+}
+
+/// Reads the explicit sidechain source track id of one audio-track effect entry
+/// into `out_track`.
+///
+/// Writes `0` into `*out_track` when the effect uses the legacy
+/// sequence-accumulator fallback, or the non-zero sidechain track identity
+/// when an explicit sidechain track is configured.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, a
+/// negative or out-of-range `index`, or a null `out_track` (nothing is
+/// written).
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `out_track` must
+/// be null or point to one writable `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_track_audio_effect_sidechain_track(
+	session: *const EditorSessionHandle,
+	track: u64,
+	index: i32,
+	out_track: *mut u64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	if out_track.is_null() {
+		return false;
+	}
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	let Ok(sidechain) = crate::editor_commands::track_audio_effect_sidechain_track(
+		&session.project(),
+		track,
+		index,
+	) else {
+		return false;
+	};
+	unsafe {
+		out_track.write(sidechain.map(|id| id.identity()).unwrap_or(0));
+	}
+	true
+}
+
+/// Sets or clears the explicit sidechain source track of one audio-track effect
+/// entry as one undo entry.
+///
+/// Passing `sidechain_track == 0` clears the routing back to the legacy
+/// sequence-accumulator fallback. A non-zero `sidechain_track` requires the
+/// effect to be `Ducking` and `sidechain_track` to name a different audio
+/// track in the same sequence. Writing the already stored value is a no-op and
+/// records no undo entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, a
+/// negative or out-of-range `index`, a non-ducking effect when
+/// `sidechain_track != 0`, or an invalid, non-audio, self, or cross-sequence
+/// `sidechain_track`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and must not be used
+/// concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_set_track_audio_effect_sidechain_track(
+	session: *const EditorSessionHandle,
+	track: u64,
+	index: i32,
+	sidechain_track: u64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	let target = if sidechain_track == 0 {
+		None
+	} else {
+		let Some(id) = NodeId::from_identity(sidechain_track) else {
+			return false;
+		};
+		Some(id)
+	};
+	crate::editor_commands::set_track_audio_effect_sidechain_track(
+		&session.project(),
+		track,
+		index,
+		target,
+	)
+	.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1925,6 +2125,258 @@ mod tests {
 				std::mem::size_of::<QuercusClipAudioEffectInfo>(),
 			);
 			assert!(raw_info_bytes.iter().all(|&b| b == 0xAA));
+
+			quercus_editor_release(session_ptr);
+		}
+		quercus_undo::global::clear().unwrap();
+	}
+
+	#[test]
+	fn sidechain_track_ffi_boundary_and_roundtrip() {
+		let _undo_lock = crate::editor_commands::test_lock();
+		quercus_undo::global::clear().unwrap();
+
+		let mut out = 0xDEAD_BEEF_u64;
+		// Null session / null out checks leave out untouched.
+		unsafe {
+			assert!(!quercus_editor_clip_audio_effect_sidechain_track(
+				std::ptr::null(),
+				1,
+				0,
+				&mut out
+			));
+			assert!(!quercus_editor_track_audio_effect_sidechain_track(
+				std::ptr::null(),
+				1,
+				0,
+				&mut out
+			));
+			assert!(!quercus_editor_set_clip_audio_effect_sidechain_track(
+				std::ptr::null(),
+				1,
+				0,
+				2
+			));
+			assert!(!quercus_editor_set_track_audio_effect_sidechain_track(
+				std::ptr::null(),
+				1,
+				0,
+				2
+			));
+		}
+		assert_eq!(out, 0xDEAD_BEEF);
+
+		let session_ptr = quercus_editor_new();
+		assert!(!session_ptr.is_null());
+		let session = unsafe { &*session_ptr };
+		let project = session.project();
+		let seq_a = crate::editor_commands::create_sequence(&project, "SidechainFFI_A");
+		let seq_b = crate::editor_commands::create_sequence(&project, "SidechainFFI_B");
+		let a0_idx = crate::editor_commands::add_track(&project, seq_a, TrackType::Audio).unwrap();
+		let a1_idx = crate::editor_commands::add_track(&project, seq_a, TrackType::Audio).unwrap();
+		let v0_idx = crate::editor_commands::add_track(&project, seq_a, TrackType::Video).unwrap();
+		let b0_idx = crate::editor_commands::add_track(&project, seq_b, TrackType::Audio).unwrap();
+
+		let (t_music, t_dialogue, t_video, t_other_seq) = {
+			let g = project.lock().unwrap_or_else(|e| e.into_inner());
+			(
+				crate::editor_commands::track_ids(&g.graph, seq_a, TrackType::Audio)[a0_idx],
+				crate::editor_commands::track_ids(&g.graph, seq_a, TrackType::Audio)[a1_idx],
+				crate::editor_commands::track_ids(&g.graph, seq_a, TrackType::Video)[v0_idx],
+				crate::editor_commands::track_ids(&g.graph, seq_b, TrackType::Audio)[b0_idx],
+			)
+		};
+
+		let wav = write_stereo_sine_wav("sidechain_ffi", 48_000, 0.3);
+		let clip = attach_wav_clip(&project, seq_a, &wav.0);
+		let duck = quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID;
+		let vol = quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID;
+
+		// Note: attach_wav_clip puts clip on the first audio track of seq_a (`t_first`).
+		let t_first = {
+			let g = project.lock().unwrap_or_else(|e| e.into_inner());
+			crate::editor_commands::track_ids(&g.graph, seq_a, TrackType::Audio)[0]
+		};
+		let target_for_clip = if t_first == t_dialogue {
+			t_music
+		} else {
+			t_dialogue
+		};
+
+		crate::editor_commands::add_track_audio_effect(&project, t_music, vol, 0).unwrap();
+		crate::editor_commands::add_track_audio_effect(&project, t_music, duck, 1).unwrap();
+		crate::editor_commands::add_clip_audio_effect(&project, clip, vol, 0).unwrap();
+		crate::editor_commands::add_clip_audio_effect(&project, clip, duck, 1).unwrap();
+
+		unsafe {
+			// Null out pointers and negative/oob indices fail without writing.
+			out = 0xCAFE_u64;
+			assert!(!quercus_editor_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				std::ptr::null_mut()
+			));
+			assert!(!quercus_editor_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				1,
+				std::ptr::null_mut()
+			));
+			assert!(!quercus_editor_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				-1,
+				&mut out
+			));
+			assert!(!quercus_editor_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				9,
+				&mut out
+			));
+			assert!(!quercus_editor_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				-1,
+				&mut out
+			));
+			assert!(!quercus_editor_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				9,
+				&mut out
+			));
+			assert_eq!(out, 0xCAFE);
+
+			// Initially 0 (legacy fallback).
+			assert!(quercus_editor_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				&mut out
+			));
+			assert_eq!(out, 0);
+			out = 77;
+			assert!(quercus_editor_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				1,
+				&mut out
+			));
+			assert_eq!(out, 0);
+
+			// Reject non-ducking, self, video, cross-sequence, invalid sentinel.
+			assert!(!quercus_editor_set_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				0,
+				t_dialogue.identity()
+			));
+			assert!(!quercus_editor_set_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				t_music.identity()
+			));
+			assert!(!quercus_editor_set_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				t_video.identity()
+			));
+			assert!(!quercus_editor_set_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				t_other_seq.identity()
+			));
+			assert!(!quercus_editor_set_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				NodeId::INVALID.identity()
+			));
+			assert!(!quercus_editor_set_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				0,
+				target_for_clip.identity()
+			));
+			assert!(!quercus_editor_set_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				1,
+				t_first.identity()
+			));
+			assert!(!quercus_editor_set_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				1,
+				t_video.identity()
+			));
+			assert!(!quercus_editor_set_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				1,
+				t_other_seq.identity()
+			));
+
+			// Valid round-trip for both track and clip.
+			assert!(quercus_editor_set_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				t_dialogue.identity()
+			));
+			assert!(quercus_editor_set_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				1,
+				target_for_clip.identity()
+			));
+			assert!(quercus_editor_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				&mut out
+			));
+			assert_eq!(out, t_dialogue.identity());
+			assert!(quercus_editor_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				1,
+				&mut out
+			));
+			assert_eq!(out, target_for_clip.identity());
+
+			// Passing 0 clears back to legacy fallback.
+			assert!(quercus_editor_set_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				0
+			));
+			assert!(quercus_editor_set_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				1,
+				0
+			));
+			assert!(quercus_editor_track_audio_effect_sidechain_track(
+				session_ptr,
+				t_music.identity(),
+				1,
+				&mut out
+			));
+			assert_eq!(out, 0);
+			assert!(quercus_editor_clip_audio_effect_sidechain_track(
+				session_ptr,
+				clip.identity(),
+				1,
+				&mut out
+			));
+			assert_eq!(out, 0);
 
 			quercus_editor_release(session_ptr);
 		}

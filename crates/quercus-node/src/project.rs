@@ -235,6 +235,47 @@ impl Project {
 			guard.graph.connect(from, to, &input, element).ok();
 		}
 
+		// Remap audio-effect sidechain track ids through `id_map` so deep copies
+		// with arena holes never retain stale or dangling track references.
+		let remap_effects = |effects: &mut [crate::block::ClipAudioEffect]| {
+			for effect in effects {
+				effect.sidechain_track =
+					effect.sidechain_track.and_then(|r| id_map.get(&r).copied());
+			}
+		};
+		for new_id in guard.graph.node_ids() {
+			let Some(entry) = guard.graph.get_mut(new_id) else {
+				continue;
+			};
+			let behavior = &mut *entry.behavior;
+			if let Some(t) = behavior
+				.as_any_mut()
+				.and_then(|a| a.downcast_mut::<crate::track::TrackBehavior>())
+			{
+				remap_effects(&mut t.audio_effects);
+			} else if let Some(c) = behavior
+				.as_any_mut()
+				.and_then(|a| a.downcast_mut::<crate::block::ClipBlockBehavior>())
+			{
+				remap_effects(&mut c.core.audio_effects);
+			} else if let Some(g) = behavior
+				.as_any_mut()
+				.and_then(|a| a.downcast_mut::<crate::block::GapBlockBehavior>())
+			{
+				remap_effects(&mut g.core.audio_effects);
+			} else if let Some(t) = behavior
+				.as_any_mut()
+				.and_then(|a| a.downcast_mut::<crate::block::TransitionBlockBehavior>())
+			{
+				remap_effects(&mut t.core.audio_effects);
+			} else if let Some(a) = behavior
+				.as_any_mut()
+				.and_then(|a| a.downcast_mut::<crate::block::AdjustmentBlockBehavior>())
+			{
+				remap_effects(&mut a.core.audio_effects);
+			}
+		}
+
 		// Project state.
 		guard.root = id_map.get(&self.root).copied().unwrap_or(NodeId::INVALID);
 		guard.settings = self.settings.clone();

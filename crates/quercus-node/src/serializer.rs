@@ -1115,6 +1115,11 @@ fn load_immediate(
 /// are derived from the sequence `track_in_%1` connection.
 fn resolve_timeline_refs(graph: &mut Graph, id_map: &std::collections::HashMap<u64, NodeId>) {
 	let resolve = |id: &NodeId| id_map.get(&id.identity()).copied();
+	let remap_effects = |effects: &mut [crate::block::ClipAudioEffect]| {
+		for effect in effects {
+			effect.sidechain_track = effect.sidechain_track.and_then(|r| resolve(&r));
+		}
+	};
 
 	for id in graph.node_ids() {
 		let entry = match graph.get_mut(id) {
@@ -1139,12 +1144,14 @@ fn resolve_timeline_refs(graph: &mut Graph, id_map: &std::collections::HashMap<u
 		{
 			t.blocks = t.blocks.iter().filter_map(resolve).collect();
 			t.track_list = t.track_list.and_then(|l| resolve(&l));
+			remap_effects(&mut t.audio_effects);
 		} else if let Some(c) = behavior
 			.as_any_mut()
 			.and_then(|a| a.downcast_mut::<crate::block::ClipBlockBehavior>())
 		{
 			c.core.track = c.core.track.and_then(|t| resolve(&t));
 			c.footage = c.footage.and_then(|f| resolve(&f));
+			remap_effects(&mut c.core.audio_effects);
 			// Block links mirror the node links (C++ LinkChangeEvent).
 			c.core.links = entry.core.links.clone();
 		} else if let Some(g) = behavior
@@ -1152,18 +1159,21 @@ fn resolve_timeline_refs(graph: &mut Graph, id_map: &std::collections::HashMap<u
 			.and_then(|a| a.downcast_mut::<crate::block::GapBlockBehavior>())
 		{
 			g.core.track = g.core.track.and_then(|t| resolve(&t));
+			remap_effects(&mut g.core.audio_effects);
 			g.core.links = entry.core.links.clone();
 		} else if let Some(t) = behavior
 			.as_any_mut()
 			.and_then(|a| a.downcast_mut::<crate::block::TransitionBlockBehavior>())
 		{
 			t.core.track = t.core.track.and_then(|r| resolve(&r));
+			remap_effects(&mut t.core.audio_effects);
 			t.core.links = entry.core.links.clone();
 		} else if let Some(a) = behavior
 			.as_any_mut()
 			.and_then(|a| a.downcast_mut::<crate::block::AdjustmentBlockBehavior>())
 		{
 			a.core.track = a.core.track.and_then(|r| resolve(&r));
+			remap_effects(&mut a.core.audio_effects);
 			a.core.links = entry.core.links.clone();
 		} else if let Some(f) = behavior
 			.as_any_mut()

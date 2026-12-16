@@ -2063,6 +2063,10 @@ impl ProcessDispatcher {
 						&& !caps.is_some_and(|c| c.track_audio_effects)
 					{
 						Some("worker does not support track audio effects")
+					} else if audio.has_explicit_sidechain()
+						&& !caps.is_some_and(|c| c.sidechain_ducking)
+					{
+						Some("worker does not support explicit sidechain ducking")
 					} else {
 						None
 					}
@@ -2472,6 +2476,11 @@ impl JobDispatch for ProcessDispatcher {
 				}
 				if audio.has_active_track_buses()
 					&& !workers_support_cap(&inner.workers, |c| c.track_audio_effects)
+				{
+					return false;
+				}
+				if audio.has_explicit_sidechain()
+					&& !workers_support_cap(&inner.workers, |c| c.sidechain_ducking)
 				{
 					return false;
 				}

@@ -15,6 +15,7 @@ use quercus_render::eval;
 use quercus_render::manager::RenderManager;
 use quercus_render::ticket::{
 	AudioTicketParams, AudioTrackBus, MontageAudio, MontageClip, TicketPayload,
+	resolve_audio_track_buses,
 };
 use std::ptr;
 use std::sync;
@@ -254,7 +255,13 @@ fn audio_montage(
 	};
 	let any_solo = quercus_node::track::any_audio_track_solo(&project.graph, &sequence.track_lists);
 	let mut clips = Vec::new();
-	let mut track_buses = Vec::new();
+	let mut clip_sidechains: Vec<Vec<Option<NodeId>>> = Vec::new();
+	let mut audible_tracks: Vec<(
+		NodeId,
+		usize,
+		usize,
+		&[quercus_node::block::ClipAudioEffect],
+	)> = Vec::new();
 	for list_id in &sequence.track_lists {
 		let Some(list) = project
 			.graph
@@ -301,6 +308,13 @@ fn audio_montage(
 					continue;
 				};
 				let audio = MontageAudio::from_block_core(&clip.core);
+				clip_sidechains.push(
+					clip.core
+						.audio_effects
+						.iter()
+						.map(|e| e.sidechain_track)
+						.collect(),
+				);
 				clips.push(MontageClip {
 					filename,
 					stream_index,
@@ -316,13 +330,10 @@ fn audio_montage(
 				});
 			}
 			let clip_end = clips.len();
-			if let Some(bus) =
-				AudioTrackBus::from_track_effects(clip_start, clip_end, &track.audio_effects)
-			{
-				track_buses.push(bus);
-			}
+			audible_tracks.push((*track_id, clip_start, clip_end, &track.audio_effects));
 		}
 	}
+	let track_buses = resolve_audio_track_buses(&mut clips, &clip_sidechains, &audible_tracks);
 	(clips, track_buses)
 }
 
@@ -881,6 +892,117 @@ mod tests {
 			let (clips, buses) = audio_montage(&p, sequence, empty_range);
 			assert!(clips.is_empty());
 			assert!(buses.is_empty());
+		}
+	}
+
+	#[test]
+	fn audio_montage_resolves_explicit_sidechain_and_silences_muted_or_self() {
+		use quercus_node::block::{AUDIO_EFFECT_DUCKING_TYPE_ID, ClipAudioEffect};
+		use quercus_render::ticket::AudioSidechainSource;
+
+		let (project_ref, sequence, track1, track2) = setup_two_track_project();
+		let range = TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+
+		// Attach Ducking on Track 1 (bus 0) with explicit sidechain -> Track 2 (bus 1).
+		let mut duck = ClipAudioEffect::new(AUDIO_EFFECT_DUCKING_TYPE_ID);
+		duck.sidechain_track = Some(track2);
+		{
+			let mut p = project_ref.lock().unwrap();
+			p.graph
+				.get_mut(track1)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.audio_effects = vec![duck];
+		}
+
+		// Both tracks audible -> dense track_buses (len 2), Track 1 ducking -> Track(1).
+		{
+			let p = project_ref.lock().unwrap();
+			let (clips, buses) = audio_montage(&p, sequence, range);
+			assert_eq!(clips.len(), 2);
+			assert_eq!(buses.len(), 2);
+			assert_eq!(
+				buses[0].effects[0].sidechain,
+				Some(AudioSidechainSource::Track(1))
+			);
+			assert!(buses[1].effects.is_empty());
+		}
+
+		// Mute Track 2 -> Track 1 ducking must resolve to Silent (never legacy None!).
+		{
+			let mut p = project_ref.lock().unwrap();
+			p.graph
+				.get_mut(track2)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.muted = true;
+			let (clips, buses) = audio_montage(&p, sequence, range);
+			assert_eq!(clips.len(), 1);
+			assert_eq!(buses.len(), 1);
+			assert_eq!(
+				buses[0].effects[0].sidechain,
+				Some(AudioSidechainSource::Silent)
+			);
+		}
+
+		// Unmute Track 2, solo Track 1 -> Track 2 excluded by solo -> Silent!
+		{
+			let mut p = project_ref.lock().unwrap();
+			p.graph
+				.get_mut(track2)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.muted = false;
+			p.graph
+				.get_mut(track1)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap()
+				.solo = true;
+			let (clips, buses) = audio_montage(&p, sequence, range);
+			assert_eq!(clips.len(), 1);
+			assert_eq!(buses.len(), 1);
+			assert_eq!(
+				buses[0].effects[0].sidechain,
+				Some(AudioSidechainSource::Silent)
+			);
+		}
+
+		// Self-reference (Track 1 -> Track 1) resolves to Silent even when Track 1 is audible.
+		{
+			let mut p = project_ref.lock().unwrap();
+			let t1 = p
+				.graph
+				.get_mut(track1)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<TrackBehavior>()
+				.unwrap();
+			t1.solo = false;
+			t1.audio_effects[0].sidechain_track = Some(track1);
+			let (_, buses) = audio_montage(&p, sequence, range);
+			assert_eq!(buses.len(), 2);
+			assert_eq!(
+				buses[0].effects[0].sidechain,
+				Some(AudioSidechainSource::Silent)
+			);
 		}
 	}
 }

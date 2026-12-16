@@ -6,7 +6,7 @@
 > **实施状态（2026-11-25，workspace 0.7.2）**
 >
 > - 音频已完成：片段 gain/pan/fade、可撤销的片段/轨道/主总线静态效果链、Volume/Pan/EQ/Compressor/Limiter/Gate/Ducking
->   节点注册与共享混音内核、mute/solo、LUFS/峰值测量与主总线/单片段响度归一化、
+>   节点注册与共享混音内核（含 Ducking 显式 sidechain 音轨路由与拓扑求值）、mute/solo、LUFS/峰值测量与主总线/单片段响度归一化、
 >   `.ove` 序列化及 Wire/worker 传递。
 > - 音频未完成：参数关键帧/包络、子混音/路由、
 >   环绕声、音频 OFX。

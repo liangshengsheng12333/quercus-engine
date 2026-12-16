@@ -34,7 +34,7 @@
 | 变换/变形 | ✅ | Transform、Position、Corner Pin、Crop、Flip、Mirror、Swirl、Ripple、Wave、Tile、Mask（feather/invert） |
 | 生成器 | ✅ | Solid、Ramp、Checkerboard、Color Bars、Noise、Text、Shape、Polygon |
 | 基础滤镜 | ◐ | Blur、Directional Blur、Sharpen、Mosaic、Edge Detect、Dilate/Erode、Drop Shadow、Stroke、Opacity；缺 Glow、Vignette、Grain、Lens Flare、Chromatic Aberration |
-| 音频后期 | ◐ | 片段 gain/pan/fade、片段/轨道/主总线静态效果链、EQ/Compressor/Limiter/Gate/Ducking、mute/solo、LUFS/峰值测量与主总线/单片段响度归一化已接入混音；缺参数自动化和子混音/路由 |
+| 音频后期 | ◐ | 片段 gain/pan/fade、片段/轨道/主总线静态效果链、EQ/Compressor/Limiter/Gate/Ducking（含显式 sidechain 音轨路由）、mute/solo、LUFS/峰值测量与主总线/单片段响度归一化已接入混音；缺参数自动化和通用子混音/总线路由 |
 | 跟踪/稳定/降噪 | ❌ | 没有 tracker、stabilizer、降噪节点 |
 | OFX | ✅ | 有 OFX host（scan/register/instance），可以补风格化/高级滤镜 |
 
@@ -48,7 +48,7 @@
   携带 gain/pan/fade 和 `audio_effects`，`AudioTicketParams` 携带 `track_buses`
   与 `bus_effects`；`crates/quercus-render/src/eval/audio.rs` 统一处理片段包络、
   片段效果链、轨道级效果链、ducking 和主总线。预览、导出和 worker 均传递这些字段。
-  当前参数是静态值，尚无关键帧包络；轨道支持 mute/solo 与轨道级效果链。
+  当前参数是静态值，尚无关键帧包络；轨道支持 mute/solo、轨道级效果链与 Ducking 显式 sidechain 音轨路由。
 - **字幕采用 Text3 工作流**：`crates/quercus-codec/src/subtitles.rs` 提供 SRT
   解析/写出，`crates/quercus-engine/src/editor_commands/subtitles.rs` 把 cue 导入为
   视频轨 Text3 片段并导出。它不是独立字幕块模型；`margin_h/margin_v/line_spacing`
@@ -69,7 +69,7 @@
 | Log→709 输入变换 | ✅ OCIO LUT / Display Transform 可做；但没有自动识别/LUT 资产管理 |
 | 二级校色（局部肤色/天空） | ◐ 缺 HSL qualifier/Curves，只能靠 Mask + 一级调色近似 |
 | 烧录中文字幕 | ✅ SRT 可导入为 Text3 片段并随预览/导出烧录；复杂字幕样式与独立字幕轨仍受限 |
-| 音乐/旁白/ducking | ◐ 静态 gain/pan/fade、效果链和 ducking 可用；自动化与显式 sidechain 未完成 |
+| 音乐/旁白/ducking | ◐ 静态 gain/pan/fade、效果链和显式 sidechain ducking 可用；参数自动化未完成 |
 | 标题/角标 | ✅ Text + Shape + Stroke/Drop Shadow |
 | 转场 | ✅ 4 种基础类型足够（原片以硬切为主） |
 | 风格化滤镜（辉光/暗角/颗粒） | ◐ 缺，需 OFX 补 |
@@ -83,7 +83,7 @@
    `encode_subtitle` 的 0/0 时间占位路径。
 
 **P1**
-3. 音频后期：显式 sidechain、子混音/路由；
+3. 音频后期：子混音/总线路由；
    字幕独立块、OTIO/FCPXML 映射与容器字幕流。
 4. 调色：Curves、HSL qualifier/二级校色；视频示波器（histogram/waveform/vectorscope）
    或至少直方图/饱和度统计 API；LUT 资产/输入色彩空间识别。

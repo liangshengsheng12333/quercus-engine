@@ -1445,6 +1445,7 @@ fn audio_ticket_params_maps_montage_and_effects() {
 					input: "volume_in".to_string(),
 					value: WireNodeValue::Float(0.25),
 				}],
+				..Default::default()
 			}],
 		}],
 		bus_effects: Vec::new(),
@@ -1998,6 +1999,7 @@ fn render_audio_ticket_to_slot_with_track_buses_matches_inline() {
 					AUDIO_VOLUME_INPUT.to_string(),
 					quercus_node::value::NodeValue::Float(0.25),
 				)],
+				..Default::default()
 			}],
 		}],
 		bus_effects: Vec::new(),
@@ -2056,5 +2058,179 @@ fn render_audio_ticket_to_slot_with_track_buses_matches_inline() {
 			(w - i).abs() < 1e-6,
 			"worker/inline sample mismatch: worker={w} inline={i}"
 		);
+	}
+}
+
+#[test]
+fn worker_handshake_advertises_sidechain_ducking_and_renders_reversed_sidechain() {
+	use quercus_node::block::{
+		AUDIO_DUCKING_AMOUNT_INPUT, AUDIO_DUCKING_ATTACK_INPUT, AUDIO_DUCKING_RELEASE_INPUT,
+		AUDIO_DUCKING_THRESHOLD_INPUT, AUDIO_EFFECT_DUCKING_TYPE_ID, AUDIO_EFFECT_VOLUME_TYPE_ID,
+		AUDIO_VOLUME_INPUT,
+	};
+	use quercus_render::ticket::{AudioSidechainSource, AudioTrackBus, MontageAudioEffect};
+
+	let mut s = WorkerSession::create("none").unwrap();
+	let (hs, out_region, _in) = parent_side(1, 65536, false);
+	let reply = s.handle_line(&hs.to_string()).expect("hello_caps reply");
+	assert_eq!(reply["sidechain_ducking"], serde_json::json!(true));
+
+	let rate = 48_000i32;
+	let frames = (rate / 20) as usize;
+	let music_path = std::env::temp_dir().join(format!(
+		"quercus_worker_sc_music_{}.wav",
+		std::process::id()
+	));
+	let voice_path = std::env::temp_dir().join(format!(
+		"quercus_worker_sc_voice_{}.wav",
+		std::process::id()
+	));
+	let write_wav = |path: &std::path::Path, amp: f32| {
+		let path_str = path.to_string_lossy().into_owned();
+		let mut filename = [0u8; 1024];
+		filename[..path_str.len()].copy_from_slice(path_str.as_bytes());
+		let enc_params = quercus_codec::encodingparams::EncodingParams {
+			filename,
+			format: quercus_codec::exportformat::Format::WAV as i32,
+			audio_enabled: 1,
+			audio_codec: quercus_codec::exportcodec::Codec::PCM as i32,
+			audio_sample_rate: rate,
+			audio_channel_layout: 0x3,
+			audio_sample_format: quercus_core::SampleFormat::F32,
+			..Default::default()
+		};
+		let enc = quercus_codec::encoder::create_from_params(&enc_params).expect("wav encoder");
+		enc.open().expect("open wav");
+		enc.write_audio(&vec![amp; frames * 2], rate)
+			.expect("write wav");
+		let _ = enc.flush();
+		enc.close();
+		path_str
+	};
+	let music_str = write_wav(&music_path, 0.5);
+	let voice_str = write_wav(&voice_path, 0.25);
+
+	let params = AudioTicketParams {
+		viewer: 0,
+		range: TimeRange::new(Rational::new(0, 1), Rational::new(1, 20)),
+		sample_rate: rate,
+		channel_layout: 0x3,
+		montage: vec![
+			MontageClip {
+				filename: music_str,
+				stream_index: 0,
+				in_time: Rational::new(0, 1),
+				out_time: Rational::new(1, 20),
+				media_in: Rational::new(0, 1),
+				gain: 1.0,
+				pan: -1.0,
+				fade_in: Rational::new(0, 1),
+				fade_out: Rational::new(0, 1),
+				effects: Vec::new(),
+				audio_effects: Vec::new(),
+			},
+			MontageClip {
+				filename: voice_str,
+				stream_index: 0,
+				in_time: Rational::new(0, 1),
+				out_time: Rational::new(1, 20),
+				media_in: Rational::new(0, 1),
+				gain: 1.0,
+				pan: 1.0,
+				fade_in: Rational::new(0, 1),
+				fade_out: Rational::new(0, 1),
+				effects: Vec::new(),
+				audio_effects: Vec::new(),
+			},
+		],
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![MontageAudioEffect {
+					type_id: AUDIO_EFFECT_DUCKING_TYPE_ID.to_string(),
+					enabled: true,
+					params: vec![
+						(
+							AUDIO_DUCKING_THRESHOLD_INPUT.to_string(),
+							quercus_node::value::NodeValue::Float(-10.0),
+						),
+						(
+							AUDIO_DUCKING_AMOUNT_INPUT.to_string(),
+							quercus_node::value::NodeValue::Float(-12.0),
+						),
+						(
+							AUDIO_DUCKING_ATTACK_INPUT.to_string(),
+							quercus_node::value::NodeValue::Float(0.5),
+						),
+						(
+							AUDIO_DUCKING_RELEASE_INPUT.to_string(),
+							quercus_node::value::NodeValue::Float(10.0),
+						),
+					],
+					sidechain: Some(AudioSidechainSource::Track(1)),
+				}],
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![MontageAudioEffect {
+					type_id: AUDIO_EFFECT_VOLUME_TYPE_ID.to_string(),
+					enabled: true,
+					params: vec![(
+						AUDIO_VOLUME_INPUT.to_string(),
+						quercus_node::value::NodeValue::Float(2.0),
+					)],
+					sidechain: None,
+				}],
+			},
+		],
+		bus_effects: Vec::new(),
+		unclipped: false,
+	};
+	let inline = match eval::render_audio_samples(&params).expect("inline audio") {
+		quercus_render::ticket::TicketPayload::Audio(a) => a.samples,
+		_ => panic!("expected Audio payload"),
+	};
+
+	let spec = AudioTicketSpec {
+		ticket: 19,
+		slot: 0,
+		time_num: 0,
+		time_den: 1,
+		duration_num: 1,
+		duration_den: 20,
+		sample_rate: rate,
+		channel_layout: 0x3,
+		channels: 2,
+		montage: params
+			.montage
+			.iter()
+			.map(crate::worker::ipc::wire_montage_clip_from)
+			.collect(),
+		track_buses: params
+			.track_buses
+			.iter()
+			.map(crate::worker::ipc::wire_audio_track_bus_from)
+			.collect(),
+		bus_effects: Vec::new(),
+		unclipped: false,
+	};
+	let slot = s
+		.render_audio_ticket_to_slot(&spec)
+		.expect("worker sidechain render");
+	let pool = unsafe { FrameSlotPool::attach(out_region.data()) };
+	let worker_samples = unsafe {
+		let ptr = pool.slot_data(slot) as *const f32;
+		std::slice::from_raw_parts(ptr, inline.len()).to_vec()
+	};
+	let _ = fs::remove_file(&music_path);
+	let _ = fs::remove_file(&voice_path);
+
+	assert_eq!(worker_samples.len(), inline.len());
+	let steady = (frames * 3 / 4) * 2;
+	assert!(worker_samples[steady] < 0.2, "music L must be ducked");
+	for (w, i) in worker_samples.iter().zip(inline.iter()) {
+		assert!((w - i).abs() < 1e-6);
 	}
 }

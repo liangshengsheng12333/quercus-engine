@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `480a061499ecfec40bb26d079d6f50009f5f1b94bd62a725931f689472f53be7` |
-| Header lines | 1613 |
-| Functions | 758 |
+| Header SHA-256 | `0a6cd0571dafeb801223f3d3827b93cbd1c4c443e9f81ccffda8ac6b659d689c` |
+| Header lines | 1617 |
+| Functions | 762 |
 | Modules | 26 |
 | Named POD structs | 62 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 106 |
+| [`editor`](#module-editor) | 110 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 10 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **758** |
+| **Total** | **762** |
 
 ## Enums (15)
 
@@ -1993,7 +1993,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (106 functions)
+## Module: `editor` (110 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2038,6 +2038,10 @@ bool quercus_editor_clip_audio_effect_info(const void* session, uint64_t clip, i
 ### `quercus_editor_clip_audio_effect_param` — Read the audio mix state and effect chain of one clip.
 ```c
 bool quercus_editor_clip_audio_effect_param(const void* session, uint64_t clip, int32_t index, const uint8_t* input, size_t input_len, double* out);
+```
+### `quercus_editor_clip_audio_effect_sidechain_track` — Reads the explicit sidechain source track id of one clip audio effect entry.
+```c
+bool quercus_editor_clip_audio_effect_sidechain_track(const void* session, uint64_t clip, int32_t index, uint64_t* out_track);
 ```
 ### `quercus_editor_clip_audio_state` — Read the audio mix state and effect chain of one clip.
 ```c
@@ -2355,6 +2359,10 @@ bool quercus_editor_set_clip_audio_effect_enabled(const void* session, uint64_t 
 ```c
 bool quercus_editor_set_clip_audio_effect_param(const void* session, uint64_t clip, int32_t index, const uint8_t* input_id, size_t input_id_len, double value);
 ```
+### `quercus_editor_set_clip_audio_effect_sidechain_track` — Sets or clears the explicit sidechain source track of one clip audio effect entry as one undo entry.
+```c
+bool quercus_editor_set_clip_audio_effect_sidechain_track(const void* session, uint64_t clip, int32_t index, uint64_t sidechain_track);
+```
 ### `quercus_editor_set_clip_fade` — Sets a clip's linear fade-in/fade-out durations as one undo entry.
 ```c
 bool quercus_editor_set_clip_fade(const void* session, uint64_t clip, int64_t fade_in_num, int64_t fade_in_den, int64_t fade_out_num, int64_t fade_out_den);
@@ -2383,6 +2391,10 @@ bool quercus_editor_set_track_audio_effect_enabled(const void* session, uint64_t
 ```c
 bool quercus_editor_set_track_audio_effect_param(const void* session, uint64_t track, int32_t index, const uint8_t* input_id, size_t input_id_len, double value);
 ```
+### `quercus_editor_set_track_audio_effect_sidechain_track` — Sets or clears the explicit sidechain source track of one audio-track effect entry as one undo entry.
+```c
+bool quercus_editor_set_track_audio_effect_sidechain_track(const void* session, uint64_t track, int32_t index, uint64_t sidechain_track);
+```
 ### `quercus_editor_storage_bound` — Queries whether the project currently has an active write-through binding.
 ```c
 bool quercus_editor_storage_bound(const void* session);
@@ -2410,6 +2422,10 @@ bool quercus_editor_track_audio_effect_info(const void* session, uint64_t track,
 ### `quercus_editor_track_audio_effect_param` — Read an audio track's effect chain.
 ```c
 bool quercus_editor_track_audio_effect_param(const void* session, uint64_t track, int32_t index, const uint8_t* input, size_t input_len, double* out);
+```
+### `quercus_editor_track_audio_effect_sidechain_track` — Reads the explicit sidechain source track id of one audio-track effect entry.
+```c
+bool quercus_editor_track_audio_effect_sidechain_track(const void* session, uint64_t track, int32_t index, uint64_t* out_track);
 ```
 ### `quercus_editor_unbind` — Explicitly flushes pending writes and removes the library binding.
 ```c
@@ -4633,6 +4649,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 691 | 758 |
-| Functions (neutral fallback) | 67 | 758 |
+| Functions (Rust SDK summary) | 695 | 762 |
+| Functions (neutral fallback) | 67 | 762 |
 | Types and callbacks (Rust SDK summary) | 68 | 91 |

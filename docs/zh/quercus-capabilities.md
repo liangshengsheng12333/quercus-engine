@@ -78,8 +78,8 @@ Oak 是参考实现，其他前端可以用同一套引擎构建自己的编辑�
 | 音频 | 音频渲染 | `task::render_audio`、`AudioBlock`、`LevelStats` | 48k/立体声等 |
 | 音频 | 波形分析 | `extract_waveform`、`Waveform::{peaks,point}`、`audio_analysis::{place_by_source_time,place_by_waveform_offset,estimate_envelope_offset,estimate_stretch_offset}` | 对齐/包络/拉伸估计 |
 | 音频 | 音频效果节点 | `Volume`、`Pan`、`EQ`、`Compressor`、`Limiter`、`Gate`、`Ducking` 节点与共享混音内核 | 已注册节点工厂并接入预览、离线和 worker 混音 |
-| 音频 | 片段效果链 | `add_clip_audio_effect`、`remove_clip_audio_effect`、`set_clip_audio_effect_{enabled,param}` | Volume/Pan/EQ/Compressor/Limiter/Gate/Ducking；静态参数、有序执行、可撤销 |
-| 音频 | 轨道效果链 | `track_audio_effects`、`add_track_audio_effect`、`remove_track_audio_effect`、`set_track_audio_effect_{enabled,param}` | 音轨级 Volume/Pan/EQ/Compressor/Limiter/Gate/Ducking；Clip → Track → Master-Bus 有序混音，随 `.ove` 保存，可撤销 |
+| 音频 | 片段效果链 | `add_clip_audio_effect`、`remove_clip_audio_effect`、`set_clip_audio_effect_{enabled,param,sidechain_track}`、`clip_audio_effect_sidechain_track` | Volume/Pan/EQ/Compressor/Limiter/Gate/Ducking（含显式 sidechain 音轨路由）；静态参数、有序执行、可撤销 |
+| 音频 | 轨道效果链 | `track_audio_effects`、`add_track_audio_effect`、`remove_track_audio_effect`、`set_track_audio_effect_{enabled,param,sidechain_track}`、`track_audio_effect_sidechain_track` | 音轨级 Volume/Pan/EQ/Compressor/Limiter/Gate/Ducking（含显式 sidechain 音轨路由）；Clip → Track → Master-Bus 有序混音，随 `.ove` 保存，可撤销 |
 | 音频 | 主总线效果 | `audio_bus_effects`、`add_audio_bus_effect`、`remove_audio_bus_effect`、`set_audio_bus_effect_{enabled,param}` | 总线 Volume/Pan/EQ/Compressor/Limiter/Gate；随工程设置保存 |
 | 音频 | 响度测量与归一化 | `EditorSession::{measure_loudness,normalize_loudness,normalize_clip_loudness}` | 近似 EBU R128 integrated LUFS 与 4x 插值峰值；支持目标 LUFS + 真峰值上限可撤销归一化（序列主总线 / 单片段） |
 | 音频 | 音频导出 | `EncodingParams`（AAC/PCM/MP3/FLAC/Opus/Vorbis 等） | 随容器而定 |

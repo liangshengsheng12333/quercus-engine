@@ -618,6 +618,7 @@ impl WorkerSession {
 			"max_slot_bytes": hs.slot_data_bytes,
 			"unclipped_audio": true,
 			"track_audio_effects": true,
+			"sidechain_ducking": true,
 		}))
 	}
 

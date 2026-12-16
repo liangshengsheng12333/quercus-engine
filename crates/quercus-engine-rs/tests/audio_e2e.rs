@@ -20,6 +20,7 @@ use std::sync::Mutex;
 const AUDIO_VOLUME_ID: &str = "org.olivevideoeditor.Olive.volume";
 const AUDIO_PAN_ID: &str = "org.olivevideoeditor.Olive.pan";
 const AUDIO_LIMITER_ID: &str = "org.olivevideoeditor.Olive.limiter";
+const AUDIO_DUCKING_ID: &str = "org.olivevideoeditor.Olive.ducking";
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -1081,5 +1082,199 @@ fn track_audio_effects_parity_isolation_ordering_and_mute_solo() {
 	assert!(
 		silent_block.samples().iter().all(|&s| s == 0.0),
 		"when no track is audible, output must be exact 0.0 silence"
+	);
+}
+
+#[test]
+fn explicit_sidechain_ducking_e2e_preview_export_save_mute_and_track_remove_undo() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	let music_wav = write_wav_fixture("sc_e2e_music", 48_000, 0x3, 440.0, 0.5);
+	let dialogue_wav = write_wav_fixture("sc_e2e_dialogue", 48_000, 0x3, 1_000.0, 0.25);
+
+	// Track 0 = music (L only), Track 1 = dialogue (R only): reversed order!
+	let (session, sequence, clip_music) =
+		setup_audio_sequence("ExplicitSidechainE2E", &music_wav.0);
+	let fps = session
+		.snapshot()
+		.sequences
+		.first()
+		.map(|s| s.frame_rate)
+		.unwrap_or(Rational::new(25, 1));
+	let one_sec_ticks = (fps.num as f64 / fps.den.max(1) as f64).round().max(1.0) as i64;
+	let footage_dialogue = session
+		.project()
+		.import_footage(dialogue_wav.0.to_str().expect("utf-8 dialogue path"))
+		.expect("import dialogue footage");
+	let clip_dialogue = session
+		.execute(EditCommand::PlaceFootageClip {
+			footage: footage_dialogue,
+			kind: TrackKind::Audio,
+			track_index: 1,
+			in_ts: 0,
+			out_ts: one_sec_ticks,
+			media_in_ts: 0,
+		})
+		.expect("place dialogue clip on track 1")
+		.primary
+		.expect("dialogue clip id");
+
+	let audio_tracks: Vec<NodeId> = session
+		.snapshot()
+		.sequences
+		.first()
+		.expect("sequence")
+		.tracks
+		.iter()
+		.filter(|t| t.kind == Some(TrackKind::Audio))
+		.map(|t| t.id)
+		.collect();
+	assert!(audio_tracks.len() >= 2);
+	let t_music = audio_tracks[0];
+	let t_dialogue = audio_tracks[1];
+
+	// Pan music hard-left and dialogue hard-right so each track is measured independently.
+	assert!(session.set_clip_pan(clip_music, -1.0));
+	assert!(session.set_clip_pan(clip_dialogue, 1.0));
+
+	// Track 1 (dialogue) gets Volume(2.0) -> post-FX peak 0.5 (-6 dBFS), crossing -10 dBFS threshold.
+	assert!(session.add_track_audio_effect(t_dialogue, AUDIO_VOLUME_ID, 0));
+	assert!(session.set_track_audio_effect_param(t_dialogue, 0, "volume_in", 2.0));
+
+	// Track 0 (music) gets Ducking targeting Track 1 explicitly.
+	assert!(session.add_track_audio_effect(t_music, AUDIO_DUCKING_ID, 0));
+	assert!(session.set_track_audio_effect_param(t_music, 0, "threshold_db", -10.0));
+	assert!(session.set_track_audio_effect_param(t_music, 0, "amount_db", -12.0));
+	assert!(session.set_track_audio_effect_param(t_music, 0, "attack_ms", 1.0));
+	assert!(session.set_track_audio_effect_param(t_music, 0, "release_ms", 10.0));
+
+	// Validation via Rust SDK: self-target and invalid target rejected.
+	assert!(!session.set_track_audio_effect_sidechain_track(t_music, 0, Some(t_music)));
+	assert!(!session.set_track_audio_effect_sidechain_track(t_music, 0, Some(NodeId::INVALID)));
+	assert!(session.set_track_audio_effect_sidechain_track(t_music, 0, Some(t_dialogue)));
+	assert_eq!(
+		session.track_audio_effect_sidechain_track(t_music, 0),
+		Some(t_dialogue)
+	);
+	let track_fx = session.track_audio_effects(t_music);
+	assert_eq!(track_fx.len(), 1);
+	assert_eq!(track_fx[0].sidechain_track, Some(t_dialogue));
+
+	// 1. Preview & Export parity: Track 0 music (L) MUST be ducked by Track 1 dialogue (R)
+	//    even though Track 0 precedes Track 1.
+	let (s_start, s_end) = (12_000, 36_000);
+	let preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	let export = export_and_decode_wav(
+		&session.project(),
+		sequence,
+		"sidechain_e2e_parity",
+		48_000,
+		0x3,
+	);
+	let prev_l = channel_rms(&preview.samples(), 2, 0, s_start, s_end);
+	let prev_r = channel_rms(&preview.samples(), 2, 1, s_start, s_end);
+	let exp_l = channel_rms(&export.samples(), 2, 0, s_start, s_end);
+	let exp_r = channel_rms(&export.samples(), 2, 1, s_start, s_end);
+	// Unducked 0.5 sine RMS is ~0.3535; -12 dB ducked RMS is ~0.089.
+	assert!(
+		prev_l < 0.15,
+		"Track 0 music L must duck against Track 1 post-FX dialogue, got RMS={prev_l}"
+	);
+	assert!(
+		(prev_r - 0.3535).abs() < 0.03,
+		"Track 1 boosted dialogue R must stay ~0.3535 RMS, got {prev_r}"
+	);
+	assert!(
+		(prev_l - exp_l).abs() < 1e-3 && (prev_r - exp_r).abs() < 1e-3,
+		"preview/export mismatch: preview=({prev_l}, {prev_r}) export=({exp_l}, {exp_r})"
+	);
+
+	// 2. Muting dialogue track degrades explicit target to Silent -> music returns to unducked (~0.3535 RMS).
+	session
+		.execute(EditCommand::SetTrackMuted {
+			track: t_dialogue,
+			muted: true,
+		})
+		.expect("mute dialogue");
+	let muted_preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	let muted_l = channel_rms(&muted_preview.samples(), 2, 0, s_start, s_end);
+	assert!(
+		(muted_l - 0.3535).abs() < 0.03,
+		"muting sidechain target must stop ducking (Silent, no fallback), got RMS={muted_l}"
+	);
+	session
+		.execute(EditCommand::SetTrackMuted {
+			track: t_dialogue,
+			muted: false,
+		})
+		.expect("unmute dialogue");
+
+	// 3. Save .ove and reopen: sidechain_track remaps and persists cleanly on both track and clip.
+	assert!(session.add_clip_audio_effect(clip_music, AUDIO_DUCKING_ID, 0));
+	assert!(session.set_clip_audio_effect_enabled(clip_music, 0, false));
+	assert!(session.set_clip_audio_effect_sidechain_track(clip_music, 0, Some(t_dialogue)));
+	assert_eq!(
+		session.clip_audio_effect_sidechain_track(clip_music, 0),
+		Some(t_dialogue)
+	);
+	assert_eq!(
+		session.clip_audio(clip_music).expect("clip audio").effects[0].sidechain_track,
+		Some(t_dialogue)
+	);
+
+	let ove_path = std::env::temp_dir()
+		.join(format!("quercus_sidechain_e2e_{}.ove", std::process::id()))
+		.to_string_lossy()
+		.into_owned();
+	session.save(&ove_path).expect("save project");
+	let reopened = EditorSession::open(&ove_path).expect("reopen project");
+	let _ = std::fs::remove_file(&ove_path);
+
+	let reopened_seq = reopened
+		.snapshot()
+		.sequences
+		.first()
+		.expect("reopened seq")
+		.id;
+	let reopened_audio_tracks: Vec<NodeId> = reopened
+		.snapshot()
+		.sequences
+		.first()
+		.expect("reopened seq")
+		.tracks
+		.iter()
+		.filter(|t| t.kind == Some(TrackKind::Audio))
+		.map(|t| t.id)
+		.collect();
+	let rt_music = reopened_audio_tracks[0];
+	let rt_dialogue = reopened_audio_tracks[1];
+	assert_eq!(
+		reopened.track_audio_effects(rt_music)[0].sidechain_track,
+		Some(rt_dialogue)
+	);
+	let reopened_preview = render_sequence_block(&reopened.project(), reopened_seq, 48_000, 0x3);
+	let reopened_l = channel_rms(&reopened_preview.samples(), 2, 0, s_start, s_end);
+	assert!(
+		reopened_l < 0.15,
+		"reopened project must preserve explicit sidechain ducking, got L RMS={reopened_l}"
+	);
+
+	// 4. Delete dialogue track -> music renders safely unducked; Undo restores routing and ducking!
+	session
+		.execute(EditCommand::RemoveTrack { track: t_dialogue })
+		.expect("remove dialogue track");
+	let deleted_preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	let deleted_l = channel_rms(&deleted_preview.samples(), 2, 0, s_start, s_end);
+	assert!(
+		(deleted_l - 0.3535).abs() < 0.03,
+		"deleted sidechain target must render safely unducked, got L RMS={deleted_l}"
+	);
+	assert!(quercus_engine_rs::node::undo());
+	let restored_preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	let restored_l = channel_rms(&restored_preview.samples(), 2, 0, s_start, s_end);
+	assert!(
+		restored_l < 0.15,
+		"undoing target track removal must automatically restore sidechain ducking, got L RMS={restored_l}"
 	);
 }

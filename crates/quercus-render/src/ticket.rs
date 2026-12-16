@@ -64,6 +64,18 @@ pub struct MontageEffect {
 	pub params: Vec<(String, value::NodeValue)>,
 }
 
+/// Explicit sidechain detector source for a `Ducking` audio effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioSidechainSource {
+	/// Read the post-track-FX output buffer of the track bus at this index in
+	/// [`AudioTicketParams::track_buses`].
+	Track(usize),
+	/// Explicitly silent detector (used when a configured sidechain track is
+	/// muted, unsoloed, deleted, or self-referencing). Never falls back to the
+	/// legacy sequence accumulator.
+	Silent,
+}
+
 /// One effect of a clip's audio effect chain (Phase 1 audio-post wiring:
 /// the mixer applies these after the clip's gain, pan and fades).
 ///
@@ -74,10 +86,11 @@ pub struct MontageEffect {
 /// evaluated; an unknown `type_id` is bypassed with a one-shot warning
 /// instead of failing the render.
 ///
-/// `Ducking` is a sidechain effect against the already-mixed sequence
-/// accumulator at the clip's position (montage order; future clips are
-/// never read). The same type on a master-bus chain has no detector and
-/// is bypassed.
+/// `Ducking` is a sidechain effect: when [`Self::sidechain`] is `Some`, its
+/// detector is read from the referenced track bus (post-track-FX) or silence;
+/// when `None`, it falls back to the already-mixed sequence accumulator at the
+/// clip's or track's position (montage order; future clips are never read).
+/// The same type on a master-bus chain has no detector and is bypassed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MontageAudioEffect {
 	/// Built-in node type id (e.g.
@@ -87,9 +100,20 @@ pub struct MontageAudioEffect {
 	pub enabled: bool,
 	/// Static parameter values (input id -> value).
 	pub params: Vec<(String, value::NodeValue)>,
+	/// Optional explicit sidechain source for `Ducking`. `None` uses the
+	/// legacy sequence-accumulator fallback.
+	pub sidechain: Option<AudioSidechainSource>,
 }
 
 impl MontageAudioEffect {
+	/// True when this effect is an enabled `Ducking` effect with explicit
+	/// sidechain routing (`sidechain.is_some()`).
+	pub fn is_explicit_sidechain_ducking(&self) -> bool {
+		self.enabled
+			&& self.type_id == block::AUDIO_EFFECT_DUCKING_TYPE_ID
+			&& self.sidechain.is_some()
+	}
+
 	/// The static value of the input named `input`, if this effect carries
 	/// one.
 	///
@@ -167,6 +191,7 @@ impl MontageAudio {
 					type_id: effect.type_id.clone(),
 					enabled: effect.enabled,
 					params: effect.params.clone(),
+					sidechain: None,
 				})
 				.collect(),
 		}
@@ -283,10 +308,135 @@ impl AudioTrackBus {
 					type_id: effect.type_id.clone(),
 					enabled: effect.enabled,
 					params: effect.params.clone(),
+					sidechain: None,
 				})
 				.collect(),
 		})
 	}
+}
+
+/// Resolve per-track audio buses and explicit `Ducking` sidechain routing for
+/// a sequence audio montage.
+///
+/// `audible_tracks` lists `(track_id, clip_start, clip_end, track_effects)` in
+/// track order for every audible audio track. `clip_sidechains` aligns 1:1
+/// with `clips`, and each inner `Vec` aligns 1:1 with `clip.audio_effects`.
+///
+/// When no active clip or track `Ducking` effect carries an explicit
+/// `sidechain_track`, this returns the sparse bus list (only audible tracks
+/// with overlapping clips and at least one enabled track effect). Otherwise,
+/// it emits one [`AudioTrackBus`] per audible audio track in track order and
+/// resolves every enabled `Ducking` effect's `sidechain` field to
+/// `Some(AudioSidechainSource::Track(bus_idx))` when the target is a different
+/// audible audio track in the same sequence, or
+/// `Some(AudioSidechainSource::Silent)` otherwise (muted, unsoloed, deleted,
+/// foreign, or self-referencing — never falling back to the legacy
+/// accumulator).
+pub fn resolve_audio_track_buses(
+	clips: &mut [MontageClip],
+	clip_sidechains: &[Vec<Option<quercus_node::id::NodeId>>],
+	audible_tracks: &[(
+		quercus_node::id::NodeId,
+		usize,
+		usize,
+		&[block::ClipAudioEffect],
+	)],
+) -> Vec<AudioTrackBus> {
+	let has_explicit = audible_tracks.iter().any(|&(_, start, end, effects)| {
+		let end_clamped = end.min(clips.len());
+		let track_explicit = start < end_clamped
+			&& effects.iter().any(|e| {
+				e.enabled
+					&& e.type_id == block::AUDIO_EFFECT_DUCKING_TYPE_ID
+					&& e.sidechain_track.is_some()
+			});
+		let clip_explicit = (start..end_clamped).any(|ci| {
+			clips[ci].audio_effects.iter().enumerate().any(|(ei, e)| {
+				e.enabled
+					&& e.type_id == block::AUDIO_EFFECT_DUCKING_TYPE_ID
+					&& clip_sidechains
+						.get(ci)
+						.and_then(|v| v.get(ei))
+						.copied()
+						.flatten()
+						.is_some()
+			})
+		});
+		track_explicit || clip_explicit
+	});
+
+	if !has_explicit {
+		return audible_tracks
+			.iter()
+			.filter_map(|&(_, start, end, effects)| {
+				AudioTrackBus::from_track_effects(start, end, effects)
+			})
+			.collect();
+	}
+
+	let track_bus_map: HashMap<quercus_node::id::NodeId, usize> = audible_tracks
+		.iter()
+		.enumerate()
+		.map(|(bus_idx, &(track_id, _, _, _))| (track_id, bus_idx))
+		.collect();
+
+	let resolve_sidechain = |own_track: quercus_node::id::NodeId,
+	                         enabled: bool,
+	                         type_id: &str,
+	                         sidechain_track: Option<quercus_node::id::NodeId>|
+	 -> Option<AudioSidechainSource> {
+		if !enabled || type_id != block::AUDIO_EFFECT_DUCKING_TYPE_ID {
+			return None;
+		}
+		let target = sidechain_track?;
+		if target == own_track {
+			return Some(AudioSidechainSource::Silent);
+		}
+		match track_bus_map.get(&target).copied() {
+			Some(bus_idx) => Some(AudioSidechainSource::Track(bus_idx)),
+			None => Some(AudioSidechainSource::Silent),
+		}
+	};
+
+	let mut buses = Vec::with_capacity(audible_tracks.len());
+	for &(track_id, start, end, track_effects) in audible_tracks {
+		let start_clamped = start.min(clips.len());
+		let end_clamped = end.min(clips.len()).max(start_clamped);
+		for ci in start_clamped..end_clamped {
+			for (ei, effect) in clips[ci].audio_effects.iter_mut().enumerate() {
+				let sc = clip_sidechains
+					.get(ci)
+					.and_then(|v| v.get(ei))
+					.copied()
+					.flatten();
+				effect.sidechain = resolve_sidechain(track_id, effect.enabled, &effect.type_id, sc);
+			}
+		}
+		let effects = if start_clamped < end_clamped && track_effects.iter().any(|e| e.enabled) {
+			track_effects
+				.iter()
+				.map(|effect| MontageAudioEffect {
+					type_id: effect.type_id.clone(),
+					enabled: effect.enabled,
+					params: effect.params.clone(),
+					sidechain: resolve_sidechain(
+						track_id,
+						effect.enabled,
+						&effect.type_id,
+						effect.sidechain_track,
+					),
+				})
+				.collect()
+		} else {
+			Vec::new()
+		};
+		buses.push(AudioTrackBus {
+			clip_start: start_clamped,
+			clip_end: end_clamped,
+			effects,
+		});
+	}
+	buses
 }
 
 /// Audio ticket parameters (M12 P1): the output format plus the audio
@@ -328,6 +478,20 @@ impl AudioTicketParams {
 			bus.clip_start < bus.clip_end
 				&& bus.clip_start < self.montage.len()
 				&& bus.effects.iter().any(|e| e.enabled)
+		})
+	}
+
+	/// True when any enabled `Ducking` effect on a montage clip or track bus
+	/// carries an explicit sidechain routing (`sidechain.is_some()`).
+	pub fn has_explicit_sidechain(&self) -> bool {
+		self.montage.iter().any(|clip| {
+			clip.audio_effects
+				.iter()
+				.any(MontageAudioEffect::is_explicit_sidechain_ducking)
+		}) || self.track_buses.iter().any(|bus| {
+			bus.effects
+				.iter()
+				.any(MontageAudioEffect::is_explicit_sidechain_ducking)
 		})
 	}
 }

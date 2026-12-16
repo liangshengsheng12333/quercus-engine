@@ -1762,3 +1762,277 @@ fn track_audio_effects_roundtrip_and_legacy_defaults() {
 	};
 	assert_eq!(loaded_track.audio_effects, expected);
 }
+
+#[test]
+fn sidechain_track_ove_roundtrip_with_arena_holes_dangling_and_deep_copy() {
+	use quercus_node::block::{
+		clip_create, ClipAudioEffect, ClipBlockBehavior, AUDIO_DUCKING_AMOUNT_INPUT,
+		AUDIO_EFFECT_DUCKING_TYPE_ID,
+	};
+	use quercus_node::id::NodeId;
+	use quercus_node::node::NodeCore;
+	use quercus_node::project::Project;
+	use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
+	use quercus_node::value::NodeValue;
+
+	let project = Project::new();
+	let (track_music, track_dialogue, clip_music) = {
+		let mut p = project.lock().unwrap();
+		p.initialize().unwrap();
+
+		// Create temporary nodes BEFORE the tracks and remove them AFTER creating
+		// the tracks so genuine arena holes precede `track_music`/`track_dialogue`,
+		// forcing their NodeIds to shift on reload and on `deep_copy()`.
+		let hole1 = p.graph.add_node(
+			NodeCore::new(),
+			Box::new(TrackBehavior::new(TrackType::Audio)),
+		);
+		let hole2 = p.graph.add_node(
+			NodeCore::new(),
+			Box::new(TrackBehavior::new(TrackType::Audio)),
+		);
+		let hole3 = p.graph.add_node(
+			NodeCore::new(),
+			Box::new(TrackBehavior::new(TrackType::Audio)),
+		);
+
+		let (seq_core, seq_behavior) = quercus_node::sequence::SequenceBehavior::create();
+		let seq_id = p.graph.add_node(seq_core, seq_behavior);
+		let mut list_behavior = TrackListBehavior::new(TrackType::Audio);
+		list_behavior.sequence = Some(seq_id);
+		let list_id = p.graph.add_node(NodeCore::new(), Box::new(list_behavior));
+
+		let mut music_b = TrackBehavior::new(TrackType::Audio);
+		music_b.track_list = Some(list_id);
+		music_b.index = 0;
+		let track_music = p.graph.add_node(NodeCore::new(), Box::new(music_b));
+
+		let mut dialogue_b = TrackBehavior::new(TrackType::Audio);
+		dialogue_b.track_list = Some(list_id);
+		dialogue_b.index = 1;
+		let track_dialogue = p.graph.add_node(NodeCore::new(), Box::new(dialogue_b));
+
+		let (clip_core, clip_behavior) = clip_create();
+		let clip_music = p.graph.add_node(clip_core, clip_behavior);
+
+		// Remove the earlier nodes now so arena holes remain before the tracks.
+		p.graph.remove_node(hole1);
+		p.graph.remove_node(hole2);
+		p.graph.remove_node(hole3);
+
+		// Dangling target id (removed node hole3, never present in saved XML).
+		let dangling_id = hole3;
+
+		let mut track_duck_valid = ClipAudioEffect::new(AUDIO_EFFECT_DUCKING_TYPE_ID);
+		track_duck_valid.set_param(AUDIO_DUCKING_AMOUNT_INPUT, NodeValue::Float(-12.0));
+		track_duck_valid.sidechain_track = Some(track_dialogue);
+
+		let mut track_duck_dangling = ClipAudioEffect::new(AUDIO_EFFECT_DUCKING_TYPE_ID);
+		track_duck_dangling.sidechain_track = Some(dangling_id);
+
+		let track_duck_legacy = ClipAudioEffect::new(AUDIO_EFFECT_DUCKING_TYPE_ID);
+
+		p.graph
+			.get_mut(track_music)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackBehavior>()
+			.unwrap()
+			.audio_effects = vec![track_duck_valid, track_duck_dangling, track_duck_legacy];
+		p.graph
+			.get_mut(track_music)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackBehavior>()
+			.unwrap()
+			.blocks = vec![clip_music];
+
+		let mut clip_duck = ClipAudioEffect::new(AUDIO_EFFECT_DUCKING_TYPE_ID);
+		clip_duck.sidechain_track = Some(track_dialogue);
+		let mut clip_duck_dangling = ClipAudioEffect::new(AUDIO_EFFECT_DUCKING_TYPE_ID);
+		clip_duck_dangling.sidechain_track = Some(dangling_id);
+		let clip_entry = p
+			.graph
+			.get_mut(clip_music)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<ClipBlockBehavior>()
+			.unwrap();
+		clip_entry.core.track = Some(track_music);
+		clip_entry.core.audio_effects = vec![clip_duck, clip_duck_dangling];
+
+		p.graph
+			.get_mut(seq_id)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<quercus_node::sequence::SequenceBehavior>()
+			.unwrap()
+			.track_lists = vec![list_id];
+		p.graph
+			.get_mut(list_id)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<TrackListBehavior>()
+			.unwrap()
+			.tracks = vec![track_music, track_dialogue];
+
+		// Verify duplicate() preserves sidechain_track on both TrackBehavior and ClipBlockBehavior.
+		let dup_track = p
+			.graph
+			.get(track_music)
+			.unwrap()
+			.behavior
+			.duplicate(&NodeCore::empty())
+			.unwrap();
+		let dup_track = dup_track
+			.as_any()
+			.unwrap()
+			.downcast_ref::<TrackBehavior>()
+			.unwrap();
+		assert_eq!(
+			dup_track.audio_effects[0].sidechain_track,
+			Some(track_dialogue)
+		);
+		let dup_clip = p
+			.graph
+			.get(clip_music)
+			.unwrap()
+			.behavior
+			.duplicate(&NodeCore::empty())
+			.unwrap();
+		let dup_clip = dup_clip
+			.as_any()
+			.unwrap()
+			.downcast_ref::<ClipBlockBehavior>()
+			.unwrap();
+		assert_eq!(
+			dup_clip.core.audio_effects[0].sidechain_track,
+			Some(track_dialogue)
+		);
+
+		(track_music, track_dialogue, clip_music)
+	};
+
+	// 1. Save XML: sidechain_track attribute written only when Some(valid), omitted for None.
+	let xml = {
+		let p = project.lock().unwrap();
+		quercus_node::serializer::save(&p).unwrap()
+	};
+	let expected_attr = format!("sidechain_track=\"{}\"", track_dialogue.identity());
+	assert!(xml.contains(&expected_attr));
+	assert!(
+		!xml.contains(&format!(
+			"sidechain_track=\"{}\"",
+			NodeId::INVALID.identity()
+		)),
+		"invalid sentinel must never be serialized"
+	);
+
+	// 2. Reload via load_with_id_map: arena holes cause NodeIds to shift,
+	//    valid sidechain_track remaps to the NEW dialogue track NodeId,
+	//    dangling sidechain_track drops to None, legacy stays None.
+	let (loaded, id_map) = quercus_node::serializer::load_with_id_map(&xml).unwrap();
+	let new_music = *id_map.get(&track_music.identity()).unwrap();
+	let new_dialogue = *id_map.get(&track_dialogue.identity()).unwrap();
+	let new_clip = *id_map.get(&clip_music.identity()).unwrap();
+	assert_ne!(
+		new_dialogue, track_dialogue,
+		"arena holes should cause reloaded track id to shift"
+	);
+	{
+		let l = loaded.lock().unwrap();
+		let loaded_music = l
+			.graph
+			.get(new_music)
+			.unwrap()
+			.behavior
+			.as_any()
+			.unwrap()
+			.downcast_ref::<TrackBehavior>()
+			.unwrap();
+		assert_eq!(loaded_music.audio_effects.len(), 3);
+		assert_eq!(
+			loaded_music.audio_effects[0].sidechain_track,
+			Some(new_dialogue)
+		);
+		assert_eq!(
+			loaded_music.audio_effects[1].sidechain_track, None,
+			"dangling sidechain id must be dropped to None on load"
+		);
+		assert_eq!(loaded_music.audio_effects[2].sidechain_track, None);
+
+		let loaded_clip = l
+			.graph
+			.get(new_clip)
+			.unwrap()
+			.behavior
+			.as_any()
+			.unwrap()
+			.downcast_ref::<ClipBlockBehavior>()
+			.unwrap();
+		assert_eq!(
+			loaded_clip.core.audio_effects[0].sidechain_track,
+			Some(new_dialogue)
+		);
+		assert_eq!(loaded_clip.core.audio_effects[1].sidechain_track, None);
+	}
+
+	// 3. Project::deep_copy() with arena holes remaps valid sidechain_track to the
+	//    copied dialogue track NodeId and drops dangling IDs to None.
+	let copy = {
+		let p = project.lock().unwrap();
+		p.deep_copy().expect("deep copy")
+	};
+	{
+		let c = copy.lock().unwrap();
+		let mut copied_music = None;
+		let mut copied_dialogue_id = None;
+		let mut copied_clip = None;
+		for id in c.graph.node_ids() {
+			if let Some(t) = c
+				.graph
+				.get(id)
+				.and_then(|e| e.behavior.as_any())
+				.and_then(|a| a.downcast_ref::<TrackBehavior>())
+			{
+				if t.index == 0 {
+					copied_music = Some(t.clone());
+				} else if t.index == 1 {
+					copied_dialogue_id = Some(id);
+				}
+			} else if let Some(cb) = c
+				.graph
+				.get(id)
+				.and_then(|e| e.behavior.as_any())
+				.and_then(|a| a.downcast_ref::<ClipBlockBehavior>())
+			{
+				copied_clip = Some(cb.core.clone());
+			}
+		}
+		let copied_dialogue_id = copied_dialogue_id.expect("copied dialogue track");
+		assert_ne!(copied_dialogue_id, track_dialogue);
+		let copied_music = copied_music.expect("copied music track");
+		assert_eq!(
+			copied_music.audio_effects[0].sidechain_track,
+			Some(copied_dialogue_id)
+		);
+		assert_eq!(copied_music.audio_effects[1].sidechain_track, None);
+		assert_eq!(copied_music.audio_effects[2].sidechain_track, None);
+		let copied_clip = copied_clip.expect("copied music clip");
+		assert_eq!(
+			copied_clip.audio_effects[0].sidechain_track,
+			Some(copied_dialogue_id)
+		);
+		assert_eq!(copied_clip.audio_effects[1].sidechain_track, None);
+	}
+}

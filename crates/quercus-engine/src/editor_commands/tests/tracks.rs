@@ -669,3 +669,188 @@ pub(crate) fn track_audio_effects_survive_track_remove_undo_redo_and_preserve_cl
 	quercus_undo::global::clear().unwrap();
 	let _ = std::fs::remove_file(&media);
 }
+
+#[test]
+pub(crate) fn sidechain_track_commands_undo_redo_validation_and_track_removal_restore() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+
+	let (project, seq_a, track_music) = project_with_track(TrackType::Audio);
+	let dialogue_idx = add_track(&project, seq_a, TrackType::Audio).expect("add audio track 2");
+	let video_idx = add_track(&project, seq_a, TrackType::Video).expect("add video track");
+	let seq_b = create_sequence(&project, "OtherSequence");
+	let other_seq_audio_idx =
+		add_track(&project, seq_b, TrackType::Audio).expect("add audio track in seq_b");
+
+	let (track_dialogue, track_video, track_other_seq) = {
+		let g = lock(&project);
+		(
+			track_ids(&g.graph, seq_a, TrackType::Audio)[dialogue_idx],
+			track_ids(&g.graph, seq_a, TrackType::Video)[video_idx],
+			track_ids(&g.graph, seq_b, TrackType::Audio)[other_seq_audio_idx],
+		)
+	};
+
+	let media =
+		std::env::temp_dir().join(format!("quercus_sidechain_cmd_{}.mp4", std::process::id()));
+	quercus_codec::testmedia::write_test_clip(&media, 64, 64, 10, 10).expect("write test clip");
+	let footage = import_footage(&project, &media).expect("import footage");
+	let music_idx = {
+		let g = lock(&project);
+		track_ids(&g.graph, seq_a, TrackType::Audio)
+			.iter()
+			.position(|&id| id == track_music)
+			.unwrap()
+	};
+	let clip = place_footage_clip(
+		&project,
+		seq_a,
+		footage,
+		TrackType::Audio,
+		music_idx,
+		0,
+		10,
+		0,
+	)
+	.expect("place music clip");
+
+	let ducking_id = quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID;
+
+	// Attach Volume (index 0) and Ducking (index 1) on both track_music and clip.
+	add_track_audio_effect(&project, track_music, VOLUME_AUDIO_EFFECT, 0).unwrap();
+	add_track_audio_effect(&project, track_music, ducking_id, 1).unwrap();
+	add_clip_audio_effect(&project, clip, VOLUME_AUDIO_EFFECT, 0).unwrap();
+	add_clip_audio_effect(&project, clip, ducking_id, 1).unwrap();
+
+	// Initial state: None (legacy accumulator fallback).
+	assert_eq!(
+		track_audio_effect_sidechain_track(&project, track_music, 1).unwrap(),
+		None
+	);
+	assert_eq!(
+		clip_audio_effect_sidechain_track(&project, clip, 1).unwrap(),
+		None
+	);
+
+	// Negative validations for track & clip sidechain setters:
+	// 1. Non-ducking effect rejected when setting Some(target).
+	assert!(
+		set_track_audio_effect_sidechain_track(&project, track_music, 0, Some(track_dialogue))
+			.is_err()
+	);
+	assert!(
+		set_clip_audio_effect_sidechain_track(&project, clip, 0, Some(track_dialogue)).is_err()
+	);
+	// 2. Self-track rejected.
+	assert!(
+		set_track_audio_effect_sidechain_track(&project, track_music, 1, Some(track_music))
+			.is_err()
+	);
+	assert!(set_clip_audio_effect_sidechain_track(&project, clip, 1, Some(track_music)).is_err());
+	// 3. Video track (non-audio) rejected.
+	assert!(
+		set_track_audio_effect_sidechain_track(&project, track_music, 1, Some(track_video))
+			.is_err()
+	);
+	assert!(set_clip_audio_effect_sidechain_track(&project, clip, 1, Some(track_video)).is_err());
+	// 4. Cross-sequence audio track rejected.
+	assert!(
+		set_track_audio_effect_sidechain_track(&project, track_music, 1, Some(track_other_seq))
+			.is_err()
+	);
+	assert!(
+		set_clip_audio_effect_sidechain_track(&project, clip, 1, Some(track_other_seq)).is_err()
+	);
+	// 5. Out-of-bounds index and invalid node ids rejected.
+	assert!(track_audio_effect_sidechain_track(&project, track_music, 5).is_err());
+	assert!(clip_audio_effect_sidechain_track(&project, clip, 5).is_err());
+	assert!(
+		set_track_audio_effect_sidechain_track(&project, track_music, 1, Some(NodeId::INVALID))
+			.is_err()
+	);
+	assert!(
+		set_clip_audio_effect_sidechain_track(&project, clip, 1, Some(NodeId::INVALID)).is_err()
+	);
+
+	// Valid set on track and clip + no-op check (must not push duplicate undo row).
+	set_track_audio_effect_sidechain_track(&project, track_music, 1, Some(track_dialogue)).unwrap();
+	set_clip_audio_effect_sidechain_track(&project, clip, 1, Some(track_dialogue)).unwrap();
+	assert_eq!(
+		track_audio_effect_sidechain_track(&project, track_music, 1).unwrap(),
+		Some(track_dialogue)
+	);
+	assert_eq!(
+		clip_audio_effect_sidechain_track(&project, clip, 1).unwrap(),
+		Some(track_dialogue)
+	);
+
+	let undo_count = quercus_undo::global::count().unwrap();
+	set_track_audio_effect_sidechain_track(&project, track_music, 1, Some(track_dialogue)).unwrap();
+	set_clip_audio_effect_sidechain_track(&project, clip, 1, Some(track_dialogue)).unwrap();
+	assert_eq!(
+		quercus_undo::global::count().unwrap(),
+		undo_count,
+		"setting unchanged sidechain_track must be a no-op"
+	);
+
+	// Undo / Redo clip and track sidechain changes.
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(
+		clip_audio_effect_sidechain_track(&project, clip, 1).unwrap(),
+		None
+	);
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(
+		track_audio_effect_sidechain_track(&project, track_music, 1).unwrap(),
+		None
+	);
+	quercus_undo::global::redo().unwrap();
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(
+		track_audio_effect_sidechain_track(&project, track_music, 1).unwrap(),
+		Some(track_dialogue)
+	);
+	assert_eq!(
+		clip_audio_effect_sidechain_track(&project, clip, 1).unwrap(),
+		Some(track_dialogue)
+	);
+
+	// Removing target track_dialogue must NOT clear sidechain_track so Undo restores routing automatically.
+	remove_track(&project, track_dialogue).expect("remove sidechain target track");
+	assert!(!lock(&project).graph.is_valid(track_dialogue));
+	assert_eq!(
+		track_audio_effect_sidechain_track(&project, track_music, 1).unwrap(),
+		Some(track_dialogue)
+	);
+	assert_eq!(
+		clip_audio_effect_sidechain_track(&project, clip, 1).unwrap(),
+		Some(track_dialogue)
+	);
+
+	// Undo track removal -> target track is live again with identical NodeId!
+	quercus_undo::global::undo().expect("undo remove target track");
+	assert!(lock(&project).graph.is_valid(track_dialogue));
+	assert_eq!(
+		track_audio_effect_sidechain_track(&project, track_music, 1).unwrap(),
+		Some(track_dialogue)
+	);
+	assert_eq!(
+		clip_audio_effect_sidechain_track(&project, clip, 1).unwrap(),
+		Some(track_dialogue)
+	);
+
+	// Clearing back to None (legacy fallback) works and is undoable.
+	set_track_audio_effect_sidechain_track(&project, track_music, 1, None).unwrap();
+	set_clip_audio_effect_sidechain_track(&project, clip, 1, None).unwrap();
+	assert_eq!(
+		track_audio_effect_sidechain_track(&project, track_music, 1).unwrap(),
+		None
+	);
+	assert_eq!(
+		clip_audio_effect_sidechain_track(&project, clip, 1).unwrap(),
+		None
+	);
+
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(&media);
+}
